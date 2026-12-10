@@ -70,11 +70,12 @@ bunx playwright install chromium
 bun run test:e2e
 ```
 
-They cover the two live flows:
+They cover the live flows and the match stats table:
 
 - `tests/e2e/manual.spec.js` — start room → load packet → read → buzz → judge → CSV
 - `tests/e2e/buzzpoint.spec.js` — create challenge → join/resume → answer → report →
   captain judge → board
+- `tests/e2e/analytics.spec.js` — upload a match CSV → PPB per bonus and team PPTUH
 
 CI (`.github/workflows/tests.yml`) runs the Python suite, these emulator tests, and the
 Playwright smoke tests.

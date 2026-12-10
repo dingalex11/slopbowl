@@ -146,6 +146,10 @@ class ScienceBowlModerator:
         self.manual_question = {}
         # The most recently staged question (preview or live), used by recovery snapshots.
         self.current_question_payload = {}
+        # Packet metadata copied onto every log row, so an exported match can be
+        # split by category and question type after the room is gone.
+        self.current_question_category = ""
+        self.current_question_type = ""
 
     def snapshot(self) -> dict:
         """Serialize the recoverable match state. No live coroutine objects are included."""
@@ -213,6 +217,10 @@ class ScienceBowlModerator:
             self.current_q_idx = max(0, min(int(data.get("current_q_idx", 0)), len(self.question_bank)))
         except (TypeError, ValueError):
             self.current_q_idx = 0
+        if 0 <= self.current_q_idx < len(self.question_bank):
+            restored_question = self.question_bank[self.current_q_idx]
+            self.current_question_category = str(restored_question.get("category", "GENERAL") or "GENERAL").strip()
+            self.current_question_type = str(restored_question.get("type", "") or "").strip()
         self.match_log = [dict(row) for row in data.get("match_log", []) if isinstance(row, dict)]
         scores = data.get("scores") if isinstance(data.get("scores"), dict) else {}
         try:
@@ -561,7 +569,7 @@ class ScienceBowlModerator:
 
     def generate_csv(self):
         output = io.StringIO()
-        fieldnames = ["Q_Num", "Event_Type", "Team", "Player", "Correct", "Points", "Buzzpoint", "Buzz_Time", "Score_A", "Score_B"]
+        fieldnames = ["Q_Num", "Event_Type", "Team", "Player", "Correct", "Points", "Buzzpoint", "Buzz_Time", "Score_A", "Score_B", "Category", "Type"]
         writer = csv.DictWriter(output, fieldnames=fieldnames)
         writer.writeheader()
         for row in self.match_log:
@@ -579,7 +587,9 @@ class ScienceBowlModerator:
             "Buzzpoint": buzzpoint,
             "Buzz_Time": f"{buzz_time:.3f}",
             "Score_A": self.state.team_a_score,
-            "Score_B": self.state.team_b_score
+            "Score_B": self.state.team_b_score,
+            "Category": self.current_question_category,
+            "Type": self.current_question_type
         }
         self.match_log.append(entry)
         # Broadcast the new log entry directly to the UI for live updating
@@ -640,6 +650,8 @@ class ScienceBowlModerator:
                 await self.outbound_queue.put({"type": "UPDATE_STATUS", "payload": {"text": f"❌ Invalid question bank: {exc}"}})
                 return
             self.current_q_idx = 0
+            self.current_question_category = ""
+            self.current_question_type = ""
             self.state.question_number = 1
             self.state.team_a_score = 0
             self.state.team_b_score = 0
@@ -1586,6 +1598,8 @@ class ScienceBowlModerator:
                         await asyncio.sleep(1)
                         continue
                     q_data = self.question_bank[self.current_q_idx]
+                    self.current_question_category = str(q_data.get("category", "GENERAL") or "GENERAL").strip()
+                    self.current_question_type = str(q_data.get("type", "") or "").strip()
                 
                     await self.outbound_queue.put({"type": "UPDATE_STATUS", "payload": {"text": f"✅ Ready for Q{self.current_q_idx+1}. Click 'Start Tossup'"}})
                 

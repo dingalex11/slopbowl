@@ -71,6 +71,9 @@ test('offline manual match: start, read, buzz, judge, export CSV', async ({ brow
   expect(csv).toContain('TOSSUP');
   expect(csv).toContain('Team A');
   expect(csv).toContain('-4');
+  const csvHeader = csv.split(/\r?\n/)[0];
+  expect(csvHeader).toContain('Category');
+  expect(csvHeader).toContain('Type');
 
   const logRows = await page.evaluate(async () => {
     const room = localStorage.getItem('slopbowl.local.room.current');

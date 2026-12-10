@@ -838,13 +838,28 @@ class ManualReaderPageTests(unittest.TestCase):
 
 
 class ManualReaderLogTests(unittest.TestCase):
-    """The log's CSV shape is unchanged: the buzzpoint column holds the marker."""
+    """The log keeps the buzzpoint marker and carries the question metadata."""
 
     def test_the_log_stores_the_word_or_full_read(self):
         source = (ROOT / "main.py").read_text(encoding="utf-8")
         self.assertIn("self.manual_buzzpoint = \"Full Read\"", source)
         self.assertIn("buzz_text", source)
-        self.assertNotIn("Buzzpoint,", source)  # no CSV header rewrite in this change
+
+    def test_the_csv_carries_the_question_category_and_type(self):
+        moderator = ScienceBowlModerator(use_audio=False)
+        moderator.current_question_category = "Life Science"
+        moderator.current_question_type = "Short Answer"
+        asyncio.run(moderator.log_event("TOSSUP", "Team A", "Alice", True, 4, "Full Read", 0.0))
+        csv_text = moderator.generate_csv()
+        header = csv_text.splitlines()[0]
+        self.assertIn("Category", header)
+        self.assertIn("Type", header)
+        self.assertIn("Life Science,Short Answer", csv_text)
+
+    def test_the_loop_sets_the_question_metadata_before_logging(self):
+        source = (ROOT / "main.py").read_text(encoding="utf-8")
+        self.assertIn('self.current_question_category = str(q_data.get("category", "GENERAL") or "GENERAL").strip()', source)
+        self.assertIn('self.current_question_type = str(q_data.get("type", "") or "").strip()', source)
 
 
 if __name__ == "__main__":

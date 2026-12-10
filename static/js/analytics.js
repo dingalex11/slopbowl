@@ -29,7 +29,7 @@ function resetAnalytics() {
     globalTeamStats = {};
     globalPlayerStats = {};
     gamesProcessed.clear();
-    if(teamStatsBody) teamStatsBody.innerHTML = '<tr><td colspan="7" class="py-4 text-center text-slate-600">Awaiting data...</td></tr>';
+    if(teamStatsBody) teamStatsBody.innerHTML = '<tr><td colspan="8" class="py-4 text-center text-slate-600">Awaiting data...</td></tr>';
     if(playerStatsBody) playerStatsBody.innerHTML = '<tr><td colspan="7" class="py-4 text-center text-slate-600">Awaiting data...</td></tr>';
     if(csvCountBadge) csvCountBadge.style.display = "none";
     if(csvStatusText) {
@@ -111,6 +111,9 @@ function processCSVData(csvText, fileName) {
     if (gamesProcessed.has(fileName)) return;
     gamesProcessed.add(fileName);
     const headers = rows[0].map((header) => header.trim());
+    const fileTeams = new Set();
+    const fileQuestions = new Set();
+    const fileBossups = new Set();
 
     rows.slice(1).forEach((values) => {
         const row = {};
@@ -119,6 +122,10 @@ function processCSVData(csvText, fileName) {
         const team = row['Team'];
         const player = row['Player'];
         if (!team || !eventType) return;
+        fileTeams.add(team);
+        // A manual score adjustment is not a tossup heard.
+        if (row['Q_Num'] && eventType !== 'MANUAL_OVERRIDE') fileQuestions.add(row['Q_Num']);
+        if (eventType === 'BOSSUP' && row['Q_Num']) fileBossups.add(row['Q_Num']);
 
         const points = parseInt(row['Points']) || 0;
         const isCorrect = row['Correct'] === 'True';
@@ -126,7 +133,7 @@ function processCSVData(csvText, fileName) {
         const buzzpoint = row['Buzzpoint'] || "";
 
         if (!globalTeamStats[team]) {
-            globalTeamStats[team] = { games: new Set(), total_points: 0, tossup_points: 0, bonus_points: 0, correct: 0, negs: 0, interrupts: 0 };
+            globalTeamStats[team] = { games: new Set(), heard: new Set(), total_points: 0, tossup_points: 0, bonus_points: 0, bonus_heard: 0, correct: 0, negs: 0, interrupts: 0 };
         }
         globalTeamStats[team].games.add(fileName);
         globalTeamStats[team].total_points += points;
@@ -137,6 +144,7 @@ function processCSVData(csvText, fileName) {
             if (points === -4) { globalTeamStats[team].negs += 1; globalTeamStats[team].interrupts += 1; }
         } else if (eventType === 'BONUS') {
             globalTeamStats[team].bonus_points += points;
+            globalTeamStats[team].bonus_heard += 1;
         }
 
         if (player && (eventType === 'TOSSUP' || eventType === 'TOSSUP_REBOUND' || eventType === 'BOSSUP')) {
@@ -162,6 +170,16 @@ function processCSVData(csvText, fileName) {
             }
         }
     });
+
+    // Every team in a match hears every question, including the questions the other
+    // team answered. A rebound or bonus adds no tossup; a bossup is one extra tossup
+    // heard for each team, counted once per question no matter how many buzzes it had.
+    for (const team of fileTeams) {
+        const stats = globalTeamStats[team];
+        if (!stats) continue;
+        for (const qNum of fileQuestions) stats.heard.add(`${fileName}:${qNum}`);
+        for (const qNum of fileBossups) stats.heard.add(`${fileName}:bossup:${qNum}`);
+    }
 }
 
 function renderAnalyticsTables() {
@@ -171,7 +189,10 @@ function renderAnalyticsTables() {
     sortedTeams.forEach(([team, data]) => {
         const gp = data.games.size;
         const ppg = (data.total_points / gp).toFixed(2);
-        const ppb = data.correct > 0 ? (data.bonus_points / data.correct).toFixed(2) : "0.00";
+        // PPB is points per bonus played, not per correct tossup. A bossup replaces
+        // the bonus and has no BONUS row, so it cannot lower this denominator.
+        const ppb = data.bonus_heard > 0 ? (data.bonus_points / data.bonus_heard).toFixed(2) : "\u2014";
+        const ppth = data.heard.size > 0 ? (data.tossup_points / data.heard.size).toFixed(2) : "\u2014";
 
         const tr = document.createElement('tr');
         const teamCell = document.createElement('td');
@@ -180,7 +201,8 @@ function renderAnalyticsTables() {
         tr.append(teamCell);
         for (const [value, className] of [
             [gp, 'py-2 px-3'], [data.total_points, 'py-2 px-3'], [ppg, 'py-2 px-3 text-teamA'],
-            [ppb, 'py-2 px-3 text-purple-300 font-bold'], [data.correct, 'py-2 px-3'], [data.negs, 'py-2 px-3 text-red-400']
+            [ppb, 'py-2 px-3 text-purple-300 font-bold'], [ppth, 'py-2 px-3 text-teamA font-bold'],
+            [data.correct, 'py-2 px-3'], [data.negs, 'py-2 px-3 text-red-400']
         ]) {
             const cell = document.createElement('td');
             cell.className = className;
@@ -248,7 +270,7 @@ if (btnCloudAnalytics) {
             }
             
             // Standard CSV Headers expected by your processCSVData function
-            const headers = ["Q_Num", "Event_Type", "Team", "Player", "Correct", "Points", "Buzzpoint", "Buzz_Time", "Score_A", "Score_B"];
+            const headers = ["Q_Num", "Event_Type", "Team", "Player", "Correct", "Points", "Buzzpoint", "Buzz_Time", "Score_A", "Score_B", "Category", "Type"];
             
             logs.forEach(cloudDoc => {
                 const fileName = `cloud_${cloudDoc.roomId}_${cloudDoc.updatedAt}.csv`;

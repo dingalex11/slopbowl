@@ -16,6 +16,21 @@ class FrontendSecurityTests(unittest.TestCase):
         source = (ROOT / "static/js/analytics.js").read_text(encoding="utf-8")
         self.assertIn("eventType === 'BOSSUP'", source)
 
+    def test_ppb_is_points_per_bonus_not_per_correct_tossup(self):
+        source = (ROOT / "static/js/analytics.js").read_text(encoding="utf-8")
+        self.assertIn("bonus_heard: 0", source)
+        self.assertIn("globalTeamStats[team].bonus_heard += 1;", source)
+        self.assertIn("data.bonus_points / data.bonus_heard", source)
+        self.assertNotIn("data.bonus_points / data.correct", source)
+
+    def test_team_ppth_counts_each_question_once_and_a_bossup_once_more(self):
+        source = (ROOT / "static/js/analytics.js").read_text(encoding="utf-8")
+        self.assertIn("fileQuestions.add(row['Q_Num'])", source)
+        self.assertIn("fileBossups.add(row['Q_Num'])", source)
+        self.assertIn("stats.heard.add(`${fileName}:${qNum}`)", source)
+        self.assertIn("stats.heard.add(`${fileName}:bossup:${qNum}`)", source)
+        self.assertIn("data.tossup_points / data.heard.size", source)
+
     def test_analytics_renders_imported_values_as_text(self):
         source = (ROOT / "static/js/analytics.js").read_text(encoding="utf-8")
         self.assertIn("playerName.textContent", source)
