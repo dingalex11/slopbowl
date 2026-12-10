@@ -76,6 +76,16 @@ def parse_science_bowl_text(raw_text: str) -> list:
 
         # Strip internal tags from answer if present (e.g., [SB] MECH 7 or [ZZ] WAVE 4)
         answer_clean = re.sub(r"\[[A-Z0-9\s]+\]$", "", answer_clean).strip()
+        # Strip footer remnants that leaked into the final answer of a page.
+        answer_clean = re.sub(
+            r"\s*(?:High|Middle)?\s*School\s*Round.*$",
+            "",
+            answer_clean,
+            flags=re.IGNORECASE,
+        ).strip()
+        answer_clean = re.sub(
+            r"\s*Page\s*\d+.*$", "", answer_clean, flags=re.IGNORECASE
+        ).strip()
 
         # Build clean formatted text
         formatted_question = (
@@ -102,17 +112,6 @@ def parse_science_bowl_text(raw_text: str) -> list:
     # Append any remaining unpaired question
     if current_set:
         questions.append(current_set)
-
-# Strip trailing footer remnants from answers
-    answer_clean = re.sub(
-        r"\s*(?:High|Middle)?\s*School\s*Round.*$",
-        "",
-        answer_clean,
-        flags=re.IGNORECASE,
-    ).strip()
-    answer_clean = re.sub(
-        r"\s*Page\s*\d+.*$", "", answer_clean, flags=re.IGNORECASE
-    ).strip()
 
     return questions
 

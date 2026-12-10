@@ -1,0 +1,14 @@
+{
+  "name": "slopbowl",
+  "private": true,
+  "version": "1.0.0",
+  "description": "Academic competition moderation engine",
+  "scripts": {
+    "build:css": "tailwindcss -i ./static/css/tailwind-input.css -o ./static/css/tailwind.css --minify",
+    "test:e2e": "playwright test"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.49.1",
+    "tailwindcss": "^3.4.17"
+  }
+}

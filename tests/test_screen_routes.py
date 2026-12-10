@@ -350,7 +350,8 @@ class ManualEntryPointTests(unittest.TestCase):
         # allocating an in_person_ai room.
         body = function_source(UI_SOURCE, "startInPersonMatch")
         self.assertIn("const reuseManualRoom = !aiMode", body)
-        self.assertIn("&& window.ManualReader?.isManual();", body)
+        self.assertIn("&& window.ManualReader?.isManual()", body)
+        self.assertIn("&& !(window.LocalMode && window.LocalMode.isLocalRoom(window.activeRoomId));", body)
         self.assertIn("if (reuseManualRoom) {", body)
 
     def test_setup_stages_the_packet_until_the_match_starts(self):

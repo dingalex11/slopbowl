@@ -985,7 +985,8 @@ class ProfileChallengeTests(unittest.TestCase):
 
     def test_the_challenge_document_already_belongs_to_its_creator(self):
         self.assertIn('"ownerUid": owner_uid,', CHALLENGE_SERVICE_SOURCE)
-        self.assertIn('"createdAt": time.time(),', CHALLENGE_SERVICE_SOURCE)
+        self.assertIn('"createdAt": now,', CHALLENGE_SERVICE_SOURCE)
+        self.assertIn('"ownerUid": owner_uid,', CHALLENGE_SERVICE_SOURCE)
         self.assertIn('"questionCount": len(bank),', CHALLENGE_SERVICE_SOURCE)
 
     def test_the_list_is_filtered_to_the_owner_and_newest_first(self):
@@ -1044,7 +1045,9 @@ class AttemptLockTests(unittest.TestCase):
                       CHALLENGE_SERVICE_SOURCE)
 
     def test_the_bank_with_answers_is_stored_where_clients_cannot_read_it(self):
-        self.assertIn("client.collection(BANKS).document(code).set(", CHALLENGE_SERVICE_SOURCE)
+        self.assertIn("batch.set(bank_ref, {\"bank\": bank", CHALLENGE_SERVICE_SOURCE)
+        self.assertIn("batch.create(challenge_ref", CHALLENGE_SERVICE_SOURCE)
+        self.assertIn("batch.commit()", CHALLENGE_SERVICE_SOURCE)
         self.assertIn('match /challenge_banks/{code}', RULES_SOURCE)
         self.assertIn("allow read, write: if false;", RULES_SOURCE)
 

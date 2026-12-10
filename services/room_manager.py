@@ -15,6 +15,7 @@ from core.config import (
     ROOM_REAP_INTERVAL_SECONDS,
 )
 from core.events import ONLINE_PUBLIC_OUTPUTS, OWNER_ONLY_OUTPUTS
+from services import local_rooms, room_snapshots
 from services.auth_service import delete_room
 
 logger = logging.getLogger(__name__)
@@ -89,8 +90,10 @@ class RoomManager:
         self.reaper_task: asyncio.Task | None = None
         self.lock = asyncio.Lock()
         self.buzz_locks: Dict[str, asyncio.Lock] = {}
+        self.local_rooms: set[str] = set()
 
-    async def connect(self, websocket: WebSocket, room_id: str, user_id: str, role: str, seat: str | None = None, *, mode: str = "in_person", team: str | None = None, player_name: str | None = None, captain: bool = False):
+    async def connect(self, websocket: WebSocket, room_id: str, user_id: str, role: str, seat: str | None = None, *, mode: str = "in_person", team: str | None = None, player_name: str | None = None, captain: bool = False, local: bool = False):
+        restored_snapshot = None
         async with self.lock:
             self.buzz_locks.setdefault(room_id, asyncio.Lock())
             self.touch(room_id)
@@ -100,19 +103,32 @@ class RoomManager:
                     raise RuntimeError("Room capacity reached")
                 from main import ScienceBowlModerator
                 manual_reader = mode == "in_person"
-                moderator = ScienceBowlModerator(use_camera=False, use_audio=not manual_reader, manual_reader=manual_reader, initial_bank=[], inbound_queue_size=INBOUND_QUEUE_SIZE, outbound_queue_size=OUTBOUND_QUEUE_SIZE)
+                if mode in {"in_person", "in_person_ai"}:
+                    restored_snapshot = room_snapshots.load(room_id)
+                initial_bank = (restored_snapshot or {}).get("question_bank") or []
+                moderator = ScienceBowlModerator(use_camera=False, use_audio=not manual_reader, manual_reader=manual_reader, initial_bank=initial_bank, inbound_queue_size=INBOUND_QUEUE_SIZE, outbound_queue_size=OUTBOUND_QUEUE_SIZE)
                 moderator.online_mode = mode == "online"
                 moderator.online_participants = {}
                 moderator.answering_user_id = None
+                if restored_snapshot:
+                    try:
+                        moderator.restore_snapshot(restored_snapshot)
+                    except (TypeError, ValueError) as exc:
+                        logger.warning("Ignoring unusable room snapshot for %s: %s", room_id, exc)
                 self.rooms[room_id] = moderator
                 self.room_modes[room_id] = mode
                 self.active_connections[room_id] = []
+                if local:
+                    self.local_rooms.add(room_id)
                 tasks = [asyncio.create_task(moderator.run_game_loop(), name=f"game:{room_id}"), asyncio.create_task(self.listen_for_outbound(room_id, moderator), name=f"outbound:{room_id}")]
                 for task in tasks:
                     task.add_done_callback(self._log_task_failure)
                 self.room_tasks[room_id] = tasks
+                self._persist_room(room_id, moderator)
             elif self.room_modes.get(room_id, "in_person") != mode:
                 raise PermissionError("Room mode does not match its active session")
+            if local:
+                self.local_rooms.add(room_id)
             connection = RoomConnection(websocket, user_id, role, seat, team, player_name, captain)
             self.active_connections[room_id].append(connection)
             if mode == "online":
@@ -124,6 +140,9 @@ class RoomManager:
             # Re-arm the moderator's last known control so a reconnect (team change,
             # dropped socket) never leaves the HUD without a usable start button.
             await websocket.send_json({"type": "UI_STATE", "payload": dict(getattr(moderator, "ui_state", {"show": "NONE", "overrides": False}))})
+            if restored_snapshot or mode in {"in_person", "in_person_ai"}:
+                snapshot = moderator.recovery_payload()
+                await websocket.send_json({"type": "ROOM_SNAPSHOT", "payload": snapshot})
         if mode == "online":
             if moderator.online_buzz_open:
                 await websocket.send_json({"type": "OPEN_BUZZ", "payload": {"team": moderator.online_buzz_team, "captain_only": moderator.online_buzz_captain_only}})
@@ -142,6 +161,14 @@ class RoomManager:
         if not task.cancelled() and (error := task.exception()):
             logger.error("Room task failed", exc_info=(type(error), error, error.__traceback__))
 
+    @staticmethod
+    def _persist_room(room_id: str, moderator) -> None:
+        """Write the durable match state after a state-bearing broadcast."""
+        try:
+            room_snapshots.save(room_id, moderator.snapshot())
+        except Exception as exc:  # a snapshot must never wedge the live broadcast loop
+            logger.warning("Unable to persist room snapshot for %s: %s", room_id, exc)
+
     async def listen_for_outbound(self, room_id: str, moderator):
         while True:
             message = await moderator.outbound_queue.get()
@@ -156,6 +183,12 @@ class RoomManager:
                 close_task.add_done_callback(self._log_task_failure)
                 return
             await self.broadcast_to_room(room_id, message)
+            if message.get("type") in {
+                "SYNC_LOG", "UPDATE_SCORE", "UPDATE_QUESTION", "MANUAL_PHASE",
+                "UI_STATE", "MATCH_COMPLETE", "NEW_LOG_ENTRY", "BUZZPOINT_SET",
+                "CAMERA_BUZZ_STATE", "ROOM_ROSTER",
+            }:
+                self._persist_room(room_id, moderator)
 
     async def disconnect(self, connection: RoomConnection, room_id: str):
         roster_changed = False
@@ -207,6 +240,8 @@ class RoomManager:
             self.room_modes.pop(room_id, None)
             self.last_activity.pop(room_id, None)
             self.buzz_locks.pop(room_id, None)
+            is_local = room_id in self.local_rooms
+            self.local_rooms.discard(room_id)
             tasks = self.room_tasks.pop(room_id, [])
         await asyncio.gather(*(connection.websocket.close(code=code, reason=reason) for connection in connections), return_exceptions=True)
         current_task = asyncio.current_task()
@@ -214,12 +249,16 @@ class RoomManager:
             if task is not current_task:
                 task.cancel()
         await asyncio.gather(*(task for task in tasks if task is not current_task), return_exceptions=True)
-        # A closed local room must not leave its Firestore document behind: that is
-        # what kept codes "already taken" forever and stopped rooms from closing.
-        try:
-            await asyncio.to_thread(delete_room, room_id)
-        except Exception as exc:
-            logger.warning("Unable to delete room %s from the room service: %s", room_id, exc)
+        room_snapshots.delete(room_id)
+        if is_local:
+            local_rooms.delete_local_room(room_id)
+        else:
+            # A closed cloud room must not leave its Firestore document behind: that is
+            # what kept codes "already taken" forever and stopped rooms from closing.
+            try:
+                await asyncio.to_thread(delete_room, room_id)
+            except Exception as exc:
+                logger.warning("Unable to delete room %s from the room service: %s", room_id, exc)
 
     async def broadcast_to_room(self, room_id: str, message: dict):
         async with self.lock:

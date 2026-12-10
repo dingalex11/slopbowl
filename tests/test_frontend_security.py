@@ -12,6 +12,10 @@ class FrontendSecurityTests(unittest.TestCase):
         self.assertIn("input.value = currentText", source)
         self.assertNotIn('value="${currentText}"', source)
 
+    def test_analytics_counts_a_bossup_as_a_tossup(self):
+        source = (ROOT / "static/js/analytics.js").read_text(encoding="utf-8")
+        self.assertIn("eventType === 'BOSSUP'", source)
+
     def test_analytics_renders_imported_values_as_text(self):
         source = (ROOT / "static/js/analytics.js").read_text(encoding="utf-8")
         self.assertIn("playerName.textContent", source)
@@ -65,15 +69,18 @@ class FrontendSecurityTests(unittest.TestCase):
         self.assertEqual(socket_source.count("UI_STATE"), 1)
         self.assertNotIn("else if (data.type === 'UI_STATE')", socket_source)
         for control in (
-            "btn-start-tossup", "btn-start-bonus", "btn-reread-tossup",
+            "btn-start-tossup", "btn-start-bonus", "btn-start-bossup", "btn-reread-tossup",
             "btn-override-last-question",
         ):
             self.assertIn(control, ui_source)
         self.assertIn("if (payload.show === 'TOSSUP')", ui_source)
         self.assertIn("if (payload.show === 'BONUS')", ui_source)
-        self.assertIn("if (payload.show === 'REREAD')", ui_source)
+        self.assertIn("if (payload.show === 'BONUS' && payload.bossup)", ui_source)
+        self.assertIn("if (payload.show === 'REREAD' && currentRoomMode === 'online')", ui_source)
         self.assertIn("if (payload.can_override && currentUserRole === 'owner')", ui_source)
-        self.assertIn("Bonus ready. Click Start Bonus, then read it aloud.", ui_source)
+        self.assertIn("payload.bossup", ui_source)
+        self.assertIn("or Bossup to play it as a toss-up.", ui_source)
+        self.assertIn("Click Start Bonus, then read it aloud.", ui_source)
 
     def test_a_stopped_or_replaced_read_never_reports_completion(self):
         """Only the read that is actually being spoken may report completion.

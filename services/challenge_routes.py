@@ -114,6 +114,7 @@ def create_challenge_router(authenticated_user) -> APIRouter:
                 data.get("qIndex"), data.get("phase"),
                 data.get("typedAnswer", ""), data.get("buzz"), data.get("timing"),
                 bool(data.get("expired", False)), data.get("outcome", "answered"),
+                data.get("submissionId"),
             )
         except PermissionError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc

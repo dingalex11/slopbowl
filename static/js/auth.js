@@ -1,6 +1,6 @@
 // /static/js/auth.js
 
-import { initializeApp } from "https://www.gstatic.com/firebasejs/12.0.0/firebase-app.js";
+import { initializeApp } from "/static/vendor/firebase/firebase-app.js";
 import { 
     getAuth, 
     signInAnonymously,
@@ -8,7 +8,7 @@ import {
     createUserWithEmailAndPassword, 
     signOut, 
     onAuthStateChanged 
-} from "https://www.gstatic.com/firebasejs/12.0.0/firebase-auth.js";
+} from "/static/vendor/firebase/firebase-auth.js";
 import { 
     getFirestore, 
     doc, 
@@ -19,7 +19,7 @@ import {
     collection, 
     addDoc, 
     getDocs
-} from "https://www.gstatic.com/firebasejs/12.0.0/firebase-firestore.js";
+} from "/static/vendor/firebase/firebase-firestore.js";
 
 // Firebase's web config is public by design: it names the project, it does not grant access
 // to it. index.html fills this in from the server environment with the project's own config
@@ -765,6 +765,10 @@ window.populateCloudPackets = async () => {
 };
 
 window.saveMatchLogToCloud = async (roomId, logData) => {
+    // Always keep the local copy: a network drop must not erase the only record of an
+    // in-person round, and offline rooms never have a Firebase user.
+    if (window.saveMatchLogLocally) window.saveMatchLogLocally(roomId, logData);
+    if (window.LocalMode && window.LocalMode.isLocalRoom(roomId)) return;
     const user = auth && auth.currentUser;
     if (!user || !roomId) return;
     

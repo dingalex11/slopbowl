@@ -88,6 +88,51 @@ function stopActionTimer() {
     if (box) box.classList.remove('border-red-500');
 }
 
+// The AI station is the one in-person mode the client, not the manual-reader HUD,
+// has to operate. Its tossup has no buzz or answer clock, so the only controls it
+// needs are the operator's Dead and Submit actions.
+function aiInPersonStation() {
+    return currentUserRole === 'owner'
+        && currentRoomMode !== 'online'
+        && !(window.ManualReader && window.ManualReader.isManual());
+}
+
+function setAiTossupControls({ dead = false, submit = false } = {}) {
+    const holder = document.getElementById('ai-tossup-actions');
+    const deadButton = document.getElementById('btn-ai-dead-tossup');
+    const submitButton = document.getElementById('btn-ai-submit-answer');
+    if (!holder) return;
+    const active = aiInPersonStation();
+    const showDead = active && Boolean(dead);
+    const showSubmit = active && Boolean(submit);
+    holder.classList.toggle('hidden', !(showDead || showSubmit));
+    if (deadButton) deadButton.classList.toggle('hidden', !showDead);
+    if (submitButton) submitButton.classList.toggle('hidden', !showSubmit);
+}
+
+function deadAiTossup() {
+    if (!aiInPersonStation()) return;
+    setAiTossupControls();
+    sendEvent('DEAD_TOSSUP', {});
+}
+
+function showInPersonBonusClock(seconds) {
+    if (currentRoomMode === 'online') return;
+    const clockWrap = document.getElementById('manual-clock-wrap');
+    if (!clockWrap) return;
+    clockWrap.classList.remove('hidden');
+    const label = document.getElementById('action-timer-label');
+    if (label) label.innerText = 'BONUS CONFER (20s)';
+    startActionTimer(Number(seconds) || 20.0, 5.0);
+}
+
+function hideInPersonBonusClock() {
+    if (currentRoomMode === 'online') return;
+    const clockWrap = document.getElementById('manual-clock-wrap');
+    if (clockWrap) clockWrap.classList.add('hidden');
+    stopActionTimer();
+}
+
 // --- AUDIO UNLOCK HACK FOR BROWSERS ---
 document.addEventListener('click', () => {
     if (!audioUnlocked) {
@@ -100,8 +145,10 @@ document.addEventListener('click', () => {
 
 // --- MAIN WEBSOCKET CONNECTION ---
 // Update the signature to accept apiKey
-function connectWebSocket(roomId, apiKey = null) {
+function connectWebSocket(roomId, apiKey = null, localToken = null) {
     window._lastApiKey = apiKey || null;
+    const savedLocalToken = localToken || (window.LocalMode ? window.LocalMode.tokenFor(roomId) : null);
+    window._localRoomToken = savedLocalToken || null;
     const wsProtocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
     const socket = new WebSocket(`${wsProtocol}//${window.location.host}/ws/${encodeURIComponent(roomId)}`);
     ws = socket;
@@ -111,6 +158,11 @@ function connectWebSocket(roomId, apiKey = null) {
         const statusEl = document.getElementById('header-status');
         if (statusEl) statusEl.innerText = `CONNECTING TO MATCH (${roomId.toUpperCase()})`;
         try {
+            if (savedLocalToken) {
+                if (socket.readyState !== WebSocket.OPEN) return;
+                socket.send(JSON.stringify({ type: "AUTH_INIT", payload: { local_token: savedLocalToken } }));
+                return;
+            }
             const idToken = window.getFirebaseIdToken ? await window.getFirebaseIdToken() : null;
             if (!idToken || socket.readyState !== WebSocket.OPEN) {
                 socket.close(4401, "Sign in required");
@@ -185,6 +237,14 @@ function connectWebSocket(roomId, apiKey = null) {
         setTimeout(async () => {
             if (ws !== closedSocket) return;
             try {
+                if (savedLocalToken) {
+                    if (window.LocalMode && window.LocalMode.tokenFor(roomId)) {
+                        connectWebSocket(roomId, null, window.LocalMode.tokenFor(roomId));
+                    } else if (statusEl) {
+                        statusEl.innerText = 'LOCAL SESSION LOST - START AGAIN';
+                    }
+                    return;
+                }
                 if (window.firebaseAuthReady) await window.firebaseAuthReady;
                 const refreshedToken = window.getFirebaseIdToken ? await window.getFirebaseIdToken() : null;
                 if (!refreshedToken) {
@@ -249,9 +309,10 @@ const ROOM_MESSAGE_HANDLERS = {
         const micLabel = document.getElementById('player-mic-label');
         if (micLabel) micLabel.innerText = (payload.text || 'STANDBY').slice(0, 42).toUpperCase();
 
-        // EXACT TRIGGER: Start the 5-second physical timer only when the backend opens the buzz window.
-        // Manual rooms use the rebound-only window; their HUD owns that clock.
-        if (payload.text === "⏳ 5 Seconds to Buzz..." && !(window.ManualReader && window.ManualReader.isManual())) {
+        // EXACT TRIGGER: the 5-second timer exists only in online rooms. Both
+        // in-person stations are untimed on tossups; the bonus clock is their only
+        // countdown.
+        if (payload.text === "⏳ 5 Seconds to Buzz..." && currentRoomMode === 'online') {
             const label = document.getElementById('action-timer-label');
             if (label) label.innerText = "REBOUND (5s)";
             startActionTimer(5.0, null);
@@ -284,6 +345,8 @@ const ROOM_MESSAGE_HANDLERS = {
         cancelSpeech();
         cancelListening();
         stopActionTimer();
+        setAiTossupControls();
+        hideInPersonBonusClock();
         // A forced end can land between the server's phase updates; leave the HUD
         // idle behind the summary rather than showing a read that is still running.
         if (window.ManualReader) window.ManualReader.setPhase({ phase: 'IDLE', seconds: null });
@@ -309,9 +372,46 @@ const ROOM_MESSAGE_HANDLERS = {
         // The server's full log is authoritative: rebuilding removes any row the
         // moderator reopened with Override Last Question.
         renderScoresheetFromLog(currentMatchLog);
+        if (window.saveMatchLogLocally && typeof currentRoomId !== 'undefined') {
+            window.saveMatchLogLocally(currentRoomId, currentMatchLog);
+        }
         // Push the full array of JSON log entries to Firestore
         if (window.saveMatchLogToCloud && typeof currentRoomId !== 'undefined') {
             window.saveMatchLogToCloud(currentRoomId, currentMatchLog);
+        }
+    },
+    ROOM_SNAPSHOT(payload) {
+        if (!payload || typeof payload !== 'object') return;
+        const scores = payload.scores || {};
+        ['score-header-a', 'hud-score-a'].forEach((id) => {
+            const el = document.getElementById(id);
+            if (el && scores.a !== undefined) el.innerText = scores.a;
+        });
+        ['score-header-b', 'hud-score-b'].forEach((id) => {
+            const el = document.getElementById(id);
+            if (el && scores.b !== undefined) el.innerText = scores.b;
+        });
+        if (Array.isArray(payload.log)) {
+            currentMatchLog = payload.log;
+            renderScoresheetFromLog(currentMatchLog);
+            if (window.saveMatchLogLocally && typeof currentRoomId !== 'undefined') {
+                window.saveMatchLogLocally(currentRoomId, currentMatchLog);
+            }
+        }
+        // Restore the stage first and the control state last: the UI state owns the
+        // prompt hint and the start buttons, so a phase/question rebuild must not
+        // overwrite the bonus prompt that the server is actually waiting on.
+        if (payload.roster && window.ManualReader) {
+            window.ManualReader.setRoster(payload.roster);
+            if (typeof updateRosterNames === 'function') updateRosterNames(payload.roster);
+        }
+        if (payload.manual_phase && window.ManualReader) window.ManualReader.setPhase(payload.manual_phase);
+        if (payload.question && window.ManualReader && window.ManualReader.isManual()) {
+            window.ManualReader.setQuestion(payload.question);
+        }
+        if (payload.ui_state && typeof applyRoomUiState === 'function') applyRoomUiState(payload.ui_state);
+        if (payload.match_complete && window.MatchSummary && Array.isArray(payload.log)) {
+            window.MatchSummary.show({ log: payload.log, score_a: scores.a, score_b: scores.b }, payload.log);
         }
     },
     UI_STATE: applyRoomUiState,
@@ -327,6 +427,8 @@ const ROOM_MESSAGE_HANDLERS = {
     },
     UPDATE_QUESTION(payload) {
         currentStageType = "TOSSUP";
+        setAiTossupControls();
+        if (aiInPersonStation()) hideInPersonBonusClock();
         if (payload.manual && window.ManualReader) {
             currentStageType = payload.phase === 'BONUS' ? 'BONUS' : 'TOSSUP';
             window.ManualReader.setQuestion(payload);
@@ -385,6 +487,7 @@ const ROOM_MESSAGE_HANDLERS = {
     },
     START_READING(payload) {
         if (window.ManualReader && window.ManualReader.isManual()) return;
+        if (aiInPersonStation()) setAiTossupControls();
         if (payload.moderator_only && currentUserRole !== 'owner') return;
         if (currentRoomMode === 'online') {
             currentReadingId = payload.reading_id || null;
@@ -414,6 +517,17 @@ const ROOM_MESSAGE_HANDLERS = {
         // The answer window replaces the read, so the "moderator is reading" banner is done.
         renderModeratorReading(false);
 
+        if (currentRoomMode !== 'online') {
+            // No tossup or answer countdown is ever started in person. A bonus clock
+            // is delivered separately as BONUS_CLOCK, so it is the only timed UI.
+            hideInPersonBonusClock();
+            setAiTossupControls({ submit: Boolean(payload.untimed) });
+            startListening(payload.untimed ? 0 : timeout, payload.expires_at || null, {
+                untimed: Boolean(payload.untimed),
+            });
+            return;
+        }
+
         if (timeout > 15.0) {
             currentStageType = "BONUS";
             updateOnlineBuzzButton();
@@ -427,6 +541,20 @@ const ROOM_MESSAGE_HANDLERS = {
         }
 
         startListening(timeout, payload.expires_at || null);
+    },
+    TOSSUP_OPEN(payload) {
+        if (!aiInPersonStation()) return;
+        setAiTossupControls({ dead: true });
+    },
+    TOSSUP_CLOSED(payload) {
+        setAiTossupControls();
+    },
+    BONUS_CLOCK(payload) {
+        if (currentRoomMode === 'online') return;
+        showInPersonBonusClock(payload && payload.seconds);
+    },
+    BONUS_CLOCK_STOP(payload) {
+        hideInPersonBonusClock();
     },
     CAMERA_BUZZ_STATE(payload) {
         if (window.CameraBuzz && typeof window.CameraBuzz.applyState === 'function') {
@@ -458,6 +586,10 @@ const ROOM_MESSAGE_HANDLERS = {
     },
     BUZZ(payload) {
         stopActionTimer();
+        if (aiInPersonStation()) {
+            setAiTossupControls();
+            hideInPersonBonusClock();
+        }
         renderModeratorReading(false);
         if (currentRoomMode === 'in_person' && window.ManualReader && window.ManualReader.isManual()) {
             setStage('BUZZ');
@@ -645,7 +777,7 @@ function applyLogEntry(payload, categoryLabel = currentCategoryAbbrev) {
 
     if (payload.Event_Type === 'DEAD_TOSSUP') return;
 
-    const setTossup = (selector, points, player, teamColorClass) => {
+    const renderBuzzedCell = (selector, points, player, teamColorClass, editableColumn) => {
         const cell = tr.querySelector(selector);
         cell.classList.remove('text-teamA', 'text-teamB', 'text-red-400', 'text-zinc-500', 'text-emerald-400');
         if (points > 0) {
@@ -659,7 +791,11 @@ function applyLogEntry(payload, categoryLabel = currentCategoryAbbrev) {
             cell.classList.add('text-zinc-500', 'font-bold');
         }
         if (payload.Edited) cell.innerText += ' *';
-        makeScoreCellEditable(cell, payload, 'TOSSUP');
+        makeScoreCellEditable(cell, payload, editableColumn);
+    };
+
+    const setTossup = (selector, points, player, teamColorClass, column = 'TOSSUP') => {
+        renderBuzzedCell(selector, points, player, teamColorClass, column);
     };
 
     const setBonus = (selector, points) => {
@@ -676,11 +812,17 @@ function applyLogEntry(payload, categoryLabel = currentCategoryAbbrev) {
         makeScoreCellEditable(cell, payload, 'BONUS');
     };
 
+    // A bossup replaces the bonus, so it renders in the bonus column with tossup
+    // scoring. Edits are sent back as BONUS entries: the row is still this question's
+    // bonus slot, and the server rewrites the existing BOSSUP row. The one buzzed-cell
+    // renderer takes the column so tossup and bossup cannot drift apart.
     if (payload.Team === 'Team A') {
         if (payload.Event_Type.includes('TOSSUP')) {
             setTossup('.ta-toss', payload.Points, payload.Player, 'text-teamA');
         } else if (payload.Event_Type === 'BONUS') {
             setBonus('.ta-bonus', payload.Points);
+        } else if (payload.Event_Type === 'BOSSUP') {
+            setTossup('.ta-bonus', payload.Points, payload.Player, 'text-teamA', 'BONUS');
         } else if (isOverride) {
             tr.querySelector('.ta-toss').innerText = '🔧';
             setBonus('.ta-bonus', payload.Points);
@@ -690,6 +832,8 @@ function applyLogEntry(payload, categoryLabel = currentCategoryAbbrev) {
             setTossup('.tb-toss', payload.Points, payload.Player, 'text-teamB');
         } else if (payload.Event_Type === 'BONUS') {
             setBonus('.tb-bonus', payload.Points);
+        } else if (payload.Event_Type === 'BOSSUP') {
+            setTossup('.tb-bonus', payload.Points, payload.Player, 'text-teamB', 'BONUS');
         } else if (isOverride) {
             tr.querySelector('.tb-toss').innerText = '🔧';
             setBonus('.tb-bonus', payload.Points);
@@ -737,6 +881,7 @@ function resetMatchHud() {
     const buzz = document.getElementById('buzz-player-name');
     if (buzz) buzz.innerText = 'FLOOR: CLEAR';
     document.getElementById('btn-override-last-question')?.classList.add('hidden');
+    document.getElementById('btn-start-bossup')?.classList.add('hidden');
     document.getElementById('btn-end-match')?.classList.remove('hidden');
     if (window.ManualReader) {
         window.ManualReader.reset();
@@ -1017,10 +1162,24 @@ function cancelListening() {
         if (mediaRecorder.state !== "inactive") mediaRecorder.stop();
     }
     audioChunks = [];
+    setAiTossupControls();
 }
 
-async function startListening(timeoutSeconds, expiresAt) {
+// The AI station records until the operator says the player has finished. This is
+// the untimed counterpart of the online 4-second answer window.
+function submitAnswer() {
+    if (!aiInPersonStation()) return;
+    setAiTossupControls();
+    if (mediaRecorder && mediaRecorder.state !== "inactive") {
+        mediaRecorder.stop();
+        return;
+    }
+    sendEvent('ANSWER_AUDIO', { audio_data: "" });
+}
+
+async function startListening(timeoutSeconds, expiresAt, options = {}) {
     const statusEl = document.getElementById('header-status');
+    const untimed = Boolean(options.untimed);
     const timeMs = timeoutSeconds * 1000;
 
     if (mediaRecorder && mediaRecorder.state !== "inactive") {
@@ -1045,6 +1204,7 @@ async function startListening(timeoutSeconds, expiresAt) {
         };
 
         mediaRecorder.onstop = () => {
+            setAiTossupControls();
             if (statusEl) statusEl.innerText = "🚀 Uploading Audio...";
             
             const audioBlob = new Blob(audioChunks, { type: 'audio/webm' });
@@ -1060,14 +1220,17 @@ async function startListening(timeoutSeconds, expiresAt) {
         mediaRecorder.start();
         if (statusEl) statusEl.innerText = "🎤 Recording (Groq Whisper)...";
 
-        recordTimeout = setTimeout(() => {
-            if (mediaRecorder.state !== "inactive") {
-                mediaRecorder.stop();
-            }
-        }, timeMs);
+        if (!untimed && timeMs > 0) {
+            recordTimeout = setTimeout(() => {
+                if (mediaRecorder.state !== "inactive") {
+                    mediaRecorder.stop();
+                }
+            }, timeMs);
+        }
 
     } catch (err) {
         console.error("Microphone access denied or error:", err);
+        setAiTossupControls();
         sendEvent('ANSWER_AUDIO', { audio_data: "" });
     }
 }

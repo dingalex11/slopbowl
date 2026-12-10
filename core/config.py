@@ -18,3 +18,11 @@ MAX_WEBSOCKET_MESSAGE_BYTES = 1024 * 1024
 MAX_FRAME_BYTES = 256 * 1024
 MAX_AUDIO_BYTES = 700 * 1024
 MAX_QUESTIONS_PER_BANK = 500
+
+# Offline in-person rooms do not use Firebase. The token-authenticated local route is
+# loopback-only in production; development/test hosts may opt into LAN access.
+LOCAL_MODE_ENABLED = os.getenv("LOCAL_MODE_ENABLED", "1").lower() not in {"0", "false", "no"}
+LOCAL_MODE_ALLOW_LAN = os.getenv("LOCAL_MODE_ALLOW_LAN", "0").lower() in {"1", "true", "yes"}
+AUTH_VERIFY_TIMEOUT_SECONDS = float(os.getenv("AUTH_VERIFY_TIMEOUT_SECONDS", "8"))
+ROOM_SNAPSHOT_DIR = PROJECT_ROOT / "data" / "room_snapshots"
+CHALLENGE_RETENTION_DAYS = int(os.getenv("CHALLENGE_RETENTION_DAYS", "30"))

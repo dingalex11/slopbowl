@@ -131,7 +131,7 @@ function processCSVData(csvText, fileName) {
         globalTeamStats[team].games.add(fileName);
         globalTeamStats[team].total_points += points;
 
-        if (eventType === 'TOSSUP' || eventType === 'TOSSUP_REBOUND') {
+        if (eventType === 'TOSSUP' || eventType === 'TOSSUP_REBOUND' || eventType === 'BOSSUP') {
             globalTeamStats[team].tossup_points += points;
             if (isCorrect) globalTeamStats[team].correct += 1;
             if (points === -4) { globalTeamStats[team].negs += 1; globalTeamStats[team].interrupts += 1; }
@@ -139,7 +139,7 @@ function processCSVData(csvText, fileName) {
             globalTeamStats[team].bonus_points += points;
         }
 
-        if (player && (eventType === 'TOSSUP' || eventType === 'TOSSUP_REBOUND')) {
+        if (player && (eventType === 'TOSSUP' || eventType === 'TOSSUP_REBOUND' || eventType === 'BOSSUP')) {
             const pKey = `${team} - ${player}`;
             if (!globalPlayerStats[pKey]) {
                 globalPlayerStats[pKey] = { team: team, games: new Set(), buzzes: 0, points: 0, correct: 0, negs: 0, int_attempts: 0, int_correct: 0, total_speed: 0.0 };

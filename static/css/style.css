@@ -1,3 +1,26 @@
+/* Vendored type: an offline match must never ask a CDN for a font. */
+@font-face {
+    font-family: 'JetBrains Mono';
+    font-style: normal;
+    font-weight: 100 800;
+    font-display: swap;
+    src: url('/static/vendor/fonts/jetbrains-mono-latin-wght-normal.woff2') format('woff2');
+}
+@font-face {
+    font-family: 'Inter';
+    font-style: normal;
+    font-weight: 100 900;
+    font-display: swap;
+    src: url('/static/vendor/fonts/inter-latin-wght-normal.woff2') format('woff2');
+}
+@font-face {
+    font-family: 'Space Grotesk';
+    font-style: normal;
+    font-weight: 300 700;
+    font-display: swap;
+    src: url('/static/vendor/fonts/space-grotesk-latin-wght-normal.woff2') format('woff2');
+}
+
 body { 
     background-color: #121214; 
     color: #d4d4d8; 
@@ -379,6 +402,15 @@ body[data-view="hud"] #header-match-score.is-live {
     color: #a9b8ca;
 }
 
+/* Connection state is a tag in the manual stage; long room ids must not push the
+   rest of the meta row off a projector screen. */
+.stage-meta #header-status {
+    max-width: 24ch;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
 .stage-status-line {
     display: flex;
     align-items: center;
@@ -748,6 +780,19 @@ body[data-view="hud"] #header-match-score.is-live {
     color: #fbbf24;
 }
 
+.match-read-actions #btn-ai-submit-answer {
+    border-color: rgba(74, 222, 128, 0.55);
+    background: rgba(34, 197, 94, 0.12);
+    color: #4ade80;
+    font-weight: 900;
+}
+
+.match-read-actions #btn-ai-dead-tossup {
+    border-color: rgba(248, 113, 113, 0.55);
+    background: rgba(239, 68, 68, 0.1);
+    color: #f87171;
+}
+
 .match-card-actions {
     display: flex;
     align-items: center;
@@ -782,6 +827,7 @@ body[data-view="hud"] #header-match-score.is-live {
 
 .match-card-actions #btn-reread-tossup,
 .match-card-actions #btn-start-bonus,
+.match-card-actions #btn-start-bossup,
 .match-card-actions #btn-override-last-question {
     background: #080e16;
     color: #67e8f9;
@@ -790,6 +836,11 @@ body[data-view="hud"] #header-match-score.is-live {
 .match-card-actions #btn-start-bonus {
     border-color: rgba(245, 158, 11, 0.55);
     color: #fbbf24;
+}
+
+.match-card-actions #btn-start-bossup {
+    border-color: rgba(167, 139, 250, 0.65);
+    color: #c4b5fd;
 }
 
 .match-card-actions #btn-override-last-question {
@@ -849,7 +900,8 @@ body[data-view="hud"] #header-match-score.is-live {
 }
 
 .match-start-buttons #btn-reread-tossup,
-.match-start-buttons #btn-start-bonus {
+.match-start-buttons #btn-start-bonus,
+.match-start-buttons #btn-start-bossup {
     background: #080e16;
     color: #67e8f9;
 }
@@ -857,6 +909,11 @@ body[data-view="hud"] #header-match-score.is-live {
 .match-start-buttons #btn-start-bonus {
     border-color: rgba(245, 158, 11, 0.55);
     color: #fbbf24;
+}
+
+.match-start-buttons #btn-start-bossup {
+    border-color: rgba(167, 139, 250, 0.65);
+    color: #c4b5fd;
 }
 
 .match-start-buttons button:hover { filter: brightness(1.12); }
@@ -1054,6 +1111,47 @@ body[data-view="hud"] #header-match-score.is-live {
     .match-buzz-banner { align-items: flex-start; flex-direction: column; }
     .stage-status-line #header-status { max-width: 100%; }
     .side-buzzer-list { grid-template-columns: 1fr; }
+}
+
+/* Manual operator aids ----------------------------------------------------- */
+.manual-key {
+    margin-left: auto;
+    flex: 0 0 auto;
+    min-width: 17px;
+    padding: 1px 3px;
+    border: 1px solid #243b53;
+    border-radius: 2px;
+    color: #64748b;
+    font-size: 8px;
+    line-height: 1.2;
+    text-align: center;
+}
+
+.match-hud.manual-large-text .match-question-text {
+    font-size: clamp(24px, 2.5vw, 34px);
+    line-height: 1.55;
+}
+
+.match-hud.manual-large-text #reader-answer-key {
+    font-size: 21px;
+}
+
+.match-hud.manual-large-text .match-buzz-main #buzz-player-name {
+    font-size: 18px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after {
+        animation-duration: 0.001ms !important;
+        animation-iteration-count: 1 !important;
+        scroll-behavior: auto !important;
+        transition-duration: 0.001ms !important;
+    }
+}
+
+:focus-visible {
+    outline: 2px solid #22d3ee;
+    outline-offset: 2px;
 }
 
 /* Match-complete summary ---------------------------------------------------

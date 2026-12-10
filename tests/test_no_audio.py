@@ -6,7 +6,7 @@ from main import ScienceBowlModerator
 
 
 class NoAudioTests(unittest.IsolatedAsyncioTestCase):
-    async def test_silent_tossup_reaches_buzz_window(self):
+    async def test_silent_tossup_opens_an_untimed_in_person_buzz(self):
         moderator = ScienceBowlModerator(
             use_audio=False,
             initial_bank=[{"tossup_text": "Question", "tossup_answer": "Answer"}],
@@ -16,10 +16,12 @@ class NoAudioTests(unittest.IsolatedAsyncioTestCase):
         try:
             await asyncio.sleep(0)
             self.assertFalse(task.done())
-            messages = [await moderator.outbound_queue.get() for _ in range(3)]
+            messages = [await moderator.outbound_queue.get() for _ in range(4)]
             self.assertEqual(messages[0]["type"], "UPDATE_QUESTION")
             self.assertEqual(messages[1]["payload"]["text"], "🔊 Reading Tossup...")
-            self.assertEqual(messages[2]["payload"]["text"], "⏳ 5 Seconds to Buzz...")
+            self.assertIn("Buzzes are live", messages[2]["payload"]["text"])
+            self.assertEqual(messages[3]["type"], "TOSSUP_OPEN")
+            self.assertNotIn("5 Seconds", messages[2]["payload"]["text"])
         finally:
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)

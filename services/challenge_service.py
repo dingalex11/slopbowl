@@ -18,6 +18,9 @@ so the answer key is never present in a member's browser.
 import time
 
 from firebase_admin import firestore
+from google.api_core.exceptions import Aborted
+
+from core.config import CHALLENGE_RETENTION_DAYS
 
 from core.challenge import (
     add_report,
@@ -121,24 +124,33 @@ def create_challenge(owner_uid, title, bank, *, read_bonuses=True, display_mode=
     for _ in range(5):
         code = generate_room_code()
         challenge_ref = client.collection(CHALLENGES).document(code)
+        bank_ref = client.collection(BANKS).document(code)
+        now = time.time()
+        expires_at = now + CHALLENGE_RETENTION_DAYS * 86400
         try:
-            challenge_ref.create({
+            # The readable challenge and the answer-bearing bank must become visible
+            # together. Two independent writes left a permanent dead code whenever the
+            # second one failed.
+            batch = client.batch()
+            batch.create(challenge_ref, {
                 "ownerUid": owner_uid,
                 "title": title,
-                "createdAt": time.time(),
+                "createdAt": now,
+                "expiresAt": expires_at,
                 "questionCount": len(bank),
                 "packetSummary": _packet_summary(bank),
                 "readBonuses": read_bonuses,
                 "displayMode": display_mode,
                 "rulesSnapshot": RULES_SNAPSHOT,
             })
+            # The bank holds the answers, so it lives where clients cannot read it.
+            batch.set(bank_ref, {"bank": bank, "createdAt": now, "expiresAt": expires_at})
+            batch.commit()
         except Exception as exc:  # noqa: BLE001 - collision vs service failure
             if _is_room_code_taken(exc):
                 last_error = exc
                 continue
             raise RuntimeError("Challenge service is unavailable") from exc
-        # The bank holds the answers, so it lives where clients cannot read it.
-        client.collection(BANKS).document(code).set({"bank": bank, "createdAt": time.time()})
         return {
             "code": code, "title": title, "questionCount": len(bank),
             "readBonuses": read_bonuses, "displayMode": display_mode,
@@ -245,6 +257,8 @@ def join_challenge(code, uid, display_name):
         code, uid, display_name, meta["questionCount"], _now_iso(),
         read_bonuses=meta["readBonuses"], display_mode=meta["displayMode"],
     )
+    run["expiresAt"] = time.time() + CHALLENGE_RETENTION_DAYS * 86400
+
     try:
         _run_ref(code, uid).create(run)
     except Exception as exc:  # noqa: BLE001 - lost a race; treat as already claimed
@@ -265,64 +279,103 @@ def next_question(code, uid):
     return next_question_payload(bank, run)
 
 
+def _run_transaction(code, uid, mutate):
+    """Read, mutate and write one run in a single Firestore transaction."""
+    client = _client()
+    run_ref = client.collection(CHALLENGES).document(code).collection(RUNS).document(uid)
+
+    @firestore.transactional
+    def apply(transaction):
+        # A transaction reads and writes through its own methods; a plain
+        # DocumentReference.set() has no transaction argument.
+        snapshot = next(iter(transaction.get(run_ref)))
+        if not snapshot.exists:
+            raise PermissionError("Join this challenge before playing")
+        run = snapshot.to_dict() or {}
+        result = mutate(run)
+        transaction.set(run_ref, run)
+        return result
+
+    try:
+        return apply(client.transaction())
+    except PermissionError:
+        raise
+    except ValueError as exc:
+        # Once its retries are exhausted the SDK reports write contention as a
+        # ValueError. That is transient, not a bad request: surface it as unavailable so
+        # the caller can safely replay with the same submissionId instead of stopping.
+        if isinstance(exc.__cause__, Aborted):
+            raise RuntimeError("Challenge service is unavailable") from exc
+        raise
+    except Exception as exc:  # noqa: BLE001
+        raise RuntimeError("Challenge service is unavailable") from exc
+
+
 def submit_answer(code, uid, q_index, phase, typed_answer="", buzz=None,
-                  timing=None, expired=False, outcome="answered"):
+                  timing=None, expired=False, outcome="answered", submission_id=None):
     """Grade one typed answer on the server and advance the run.
 
     ``buzz`` is the client's captured buzz-point (word + position + capture source);
     ``timing`` carries reactionSeconds / firstKeystrokeMs / submitMs. Neither is trusted
     for grading — grading is purely the typed answer against the packet's answer.
+
+    ``submission_id`` makes a retried request idempotent: a lost response can be
+    replayed without spending or overwriting the question twice.
     """
     bank = _get_bank(code)
-    run = _get_run(code, uid)
-    if not run:
-        raise PermissionError("Join this challenge before playing")
-    if run.get("status") == "finished":
-        raise PermissionError("This attempt is already finished")
-    try:
-        q_index = int(q_index)
-    except (TypeError, ValueError) as exc:
-        raise ValueError("Invalid question index") from exc
-    if q_index != int(run.get("cursor", 0)) or phase != run.get("phase"):
-        raise ValueError("That is not the question in play")
-    if q_index < 0 or q_index >= len(bank):
-        raise ValueError("Invalid question index")
+    if not isinstance(submission_id, str) or len(submission_id) > 128:
+        submission_id = None
 
-    question = bank[q_index]
-    expired = bool(expired)
-    if phase == "bonus":
-        correct = False if expired else grade_bonus(question, typed_answer)
-        record = run["questions"][q_index] if run["questions"] else None
-        if record is None:
-            raise ValueError("No toss-up to attach this bonus to")
-        apply_bonus_to_record(record, typed_answer, "auto-correct" if correct else "auto-wrong", expired)
-        advance_after_bonus(run, len(bank), _now_iso())
-        answer_text = question.get("bonus_answer", "")
-    else:
-        correct = False if expired else grade_tossup(question, typed_answer)
-        record = build_tossup_record(
-            question, q_index, buzz, typed_answer,
-            "auto-correct" if correct else "auto-wrong",
-            "expired" if expired else outcome,
-            timing,
-        )
-        run["questions"].append(record)
-        advance_after_tossup(run, correct, len(bank), _now_iso())
-        answer_text = question.get("tossup_answer", "")
+    def mutate(run):
+        prior = run.get("lastSubmission")
+        if submission_id and isinstance(prior, dict) and prior.get("id") == submission_id:
+            return prior.get("response")
+        if run.get("status") == "finished":
+            raise PermissionError("This attempt is already finished")
+        try:
+            index = int(q_index)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("Invalid question index") from exc
+        if index != int(run.get("cursor", 0)) or phase != run.get("phase"):
+            raise ValueError("That is not the question in play")
+        if index < 0 or index >= len(bank):
+            raise ValueError("Invalid question index")
 
-    try:
-        _run_ref(code, uid).set(run)
-    except Exception as exc:  # noqa: BLE001
-        raise RuntimeError("Challenge service is unavailable") from exc
+        question = bank[index]
+        is_expired = bool(expired)
+        if phase == "bonus":
+            correct = False if is_expired else grade_bonus(question, typed_answer)
+            record = run["questions"][index] if run.get("questions") else None
+            if record is None:
+                raise ValueError("No toss-up to attach this bonus to")
+            apply_bonus_to_record(record, typed_answer, "auto-correct" if correct else "auto-wrong", is_expired)
+            advance_after_bonus(run, len(bank), _now_iso())
+            answer_text = question.get("bonus_answer", "")
+        else:
+            correct = False if is_expired else grade_tossup(question, typed_answer)
+            record = build_tossup_record(
+                question, index, buzz, typed_answer,
+                "auto-correct" if correct else "auto-wrong",
+                "expired" if is_expired else outcome,
+                timing,
+            )
+            run.setdefault("questions", []).append(record)
+            advance_after_tossup(run, correct, len(bank), _now_iso())
+            answer_text = question.get("tossup_answer", "")
 
-    return {
-        "correct": correct,
-        "verdict": record.get("verdict") if phase != "bonus" else record.get("bonusVerdict"),
-        "phase": phase,
-        "qIndex": q_index,
-        "answer": answer_text,
-        "next": next_question_payload(bank, run),
-    }
+        response = {
+            "correct": correct,
+            "verdict": record.get("verdict") if phase != "bonus" else record.get("bonusVerdict"),
+            "phase": phase,
+            "qIndex": index,
+            "answer": answer_text,
+            "next": next_question_payload(bank, run),
+        }
+        if submission_id:
+            run["lastSubmission"] = {"id": submission_id, "response": response}
+        return response
+
+    return _run_transaction(code, uid, mutate)
 
 
 # --------------------------------------------------------------------------- reports
@@ -334,16 +387,13 @@ def report_question(code, uid, q_index, phase, reason=""):
     which run and which phase the correction applies to. It is allowed after the run
     finishes: the last question can be reported from the summary screen.
     """
-    run = _get_run(code, uid)
-    if not run:
-        raise PermissionError("Join this challenge before reporting a question")
     reason = " ".join(str(reason or "").split())[:280]
-    add_report(run, q_index, phase, reason, _now_iso())
-    try:
-        _run_ref(code, uid).set(run)
-    except Exception as exc:  # noqa: BLE001
-        raise RuntimeError("Challenge service is unavailable") from exc
-    return {"reported": True, "qIndex": int(q_index), "phase": phase}
+
+    def mutate(run):
+        add_report(run, q_index, phase, reason, _now_iso())
+        return {"reported": True, "qIndex": int(q_index), "phase": phase}
+
+    return _run_transaction(code, uid, mutate)
 
 
 def judge_answer(code, requester_uid, member_uid, q_index, phase, correct):
@@ -353,23 +403,20 @@ def judge_answer(code, requester_uid, member_uid, q_index, phase, correct):
         raise PermissionError("Only the challenge captain can judge an answer")
     if not isinstance(member_uid, str) or not member_uid:
         raise ValueError("Choose the member whose answer to judge")
-    run = _get_run(code, member_uid)
-    if not run:
-        raise PermissionError("That member has not played this challenge")
-    verdict = resolve_report(
-        run, q_index, phase, bool(correct), _now_iso(), requester_uid,
-    )
-    try:
-        _run_ref(code, member_uid).set(run)
-    except Exception as exc:  # noqa: BLE001
-        raise RuntimeError("Challenge service is unavailable") from exc
-    return {
-        "judged": True,
-        "uid": member_uid,
-        "qIndex": int(q_index),
-        "phase": phase,
-        "verdict": verdict,
-    }
+
+    def mutate(run):
+        verdict = resolve_report(
+            run, q_index, phase, bool(correct), _now_iso(), requester_uid,
+        )
+        return {
+            "judged": True,
+            "uid": member_uid,
+            "qIndex": int(q_index),
+            "phase": phase,
+            "verdict": verdict,
+        }
+
+    return _run_transaction(code, member_uid, mutate)
 
 
 # ----------------------------------------------------------------------------- board
@@ -467,3 +514,48 @@ def seed_dev_runs(code, requester_uid):
         run["finishedAt"] = now
         _run_ref(code, profile["uid"]).set(run)
     return {"seeded": len(profiles)}
+
+
+# -------------------------------------------------------------------------- retention
+
+def purge_expired_challenges(limit=50):
+    """Delete expired challenges, their banks, and every run below them.
+
+    Returns a small report so a scheduled job can log progress. Firestore has no
+    server-side recursive delete in this client path, so runs are removed in batches.
+    """
+    cutoff = time.time()
+    try:
+        expired = list(
+            _client().collection(CHALLENGES)
+            .where("expiresAt", "<=", cutoff)
+            .limit(max(1, min(int(limit), 200)))
+            .stream()
+        )
+    except Exception as exc:  # noqa: BLE001
+        raise RuntimeError("Challenge service is unavailable") from exc
+
+    deleted = 0
+    for challenge in expired:
+        code = challenge.id
+        try:
+            runs = list(challenge.reference.collection(RUNS).stream())
+        except Exception:  # noqa: BLE001 - one bad challenge must not stop the sweep
+            continue
+        try:
+            # Firestore accepts at most 500 writes per batch, so a member-heavy
+            # challenge would otherwise fail to purge on every sweep. Runs go first, in
+            # chunks; the challenge and its bank then go together.
+            for offset in range(0, len(runs), 400):
+                batch = _client().batch()
+                for run in runs[offset:offset + 400]:
+                    batch.delete(run.reference)
+                batch.commit()
+            batch = _client().batch()
+            batch.delete(challenge.reference)
+            batch.delete(_client().collection(BANKS).document(code))
+            batch.commit()
+            deleted += 1
+        except Exception:  # noqa: BLE001 - one bad challenge must not stop the sweep
+            continue
+    return {"deleted": deleted, "scanned": len(expired), "cutoff": cutoff}

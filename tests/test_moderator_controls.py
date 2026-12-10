@@ -252,6 +252,7 @@ class ModeratorControlTests(unittest.IsolatedAsyncioTestCase):
             use_audio=True,
             initial_bank=[{"tossup_text": "Question", "tossup_answer": "Answer"}],
         )
+        moderator.online_mode = True  # online rooms keep the 5-second window
         moderator.state.transition_to(GameState.READING_TOSSUP)
         moderator.inbound_queue.put_nowait(Event(type="READING_DONE", payload={}))
 
@@ -280,9 +281,14 @@ class ModeratorControlTests(unittest.IsolatedAsyncioTestCase):
             early_statuses = [m["payload"].get("text") for m in early if m.get("type") == "UPDATE_STATUS"]
             self.assertNotIn("⏳ 5 Seconds to Buzz...", early_statuses, "the stale completion skipped the read")
             self.assertIn("🔊 Reading Tossup...", early_statuses)
+            reading_id = next(
+                (m["payload"].get("reading_id") for m in early if m.get("type") == "START_READING"),
+                None,
+            )
+            self.assertTrue(reading_id, "the read did not advertise a reading id")
 
             # The real completion still advances the question normally.
-            moderator.inbound_queue.put_nowait(Event(type="READING_DONE", payload={}))
+            moderator.inbound_queue.put_nowait(Event(type="READING_DONE", payload={"reading_id": reading_id}))
             late = await collect_until_status(1.0)
             late_statuses = [m["payload"].get("text") for m in late if m.get("type") == "UPDATE_STATUS"]
             self.assertIn("⏳ 5 Seconds to Buzz...", late_statuses)
@@ -300,6 +306,7 @@ class ModeratorControlTests(unittest.IsolatedAsyncioTestCase):
             use_audio=True,
             initial_bank=[{"tossup_text": "Question", "tossup_answer": "Answer"}],
         )
+        moderator.online_mode = True  # online rooms keep the 5-second window
         moderator.state.transition_to(GameState.READING_TOSSUP)
         task = asyncio.create_task(moderator._handle_tossup_attempt(moderator.question_bank[0]))
 
@@ -308,7 +315,10 @@ class ModeratorControlTests(unittest.IsolatedAsyncioTestCase):
             while True:
                 message = await asyncio.wait_for(moderator.outbound_queue.get(), 3.0)
                 if message.get("type") == "START_READING":
-                    moderator.inbound_queue.put_nowait(Event(type="READING_FAILED", payload={}))
+                    moderator.inbound_queue.put_nowait(Event(
+                        type="READING_FAILED",
+                        payload={"reading_id": message["payload"].get("reading_id")},
+                    ))
                 elif message.get("type") == "UPDATE_STATUS":
                     statuses.append(message["payload"]["text"])
                     if len(statuses) >= 3:
@@ -334,6 +344,7 @@ class ModeratorControlTests(unittest.IsolatedAsyncioTestCase):
             use_audio=True,
             initial_bank=[{"tossup_text": "Question " * 40, "tossup_answer": "Answer"}],
         )
+        moderator.online_mode = True  # online rooms keep the 5-second window
         moderator.state.transition_to(GameState.READING_TOSSUP)
 
         async def run(earliest):
@@ -348,15 +359,23 @@ class ModeratorControlTests(unittest.IsolatedAsyncioTestCase):
                         continue
                     seen.append(message)
                     if message.get("type") == "START_READING":
-                        moderator.inbound_queue.put_nowait(Event(type="READING_DONE", payload={}))
+                        moderator.inbound_queue.put_nowait(Event(
+                            type="READING_DONE",
+                            payload={"reading_id": message["payload"].get("reading_id")},
+                        ))
 
             await watch(earliest)
+            reading_id = next(
+                (m["payload"].get("reading_id") for m in seen if m.get("type") == "START_READING"),
+                None,
+            )
+            self.assertTrue(reading_id, "the read did not advertise a reading id")
             early_statuses = [m["payload"].get("text") for m in seen if m.get("type") == "UPDATE_STATUS"]
             self.assertNotIn("⏳ 5 Seconds to Buzz...", early_statuses, "an impossible report ended the read")
 
             # The real read reports when it is done, and only then does the window open.
             self.assertTrue(moderator.read_session.report_is_early() is False, "the phantom report was still inside the believable window")
-            moderator.inbound_queue.put_nowait(Event(type="READING_DONE", payload={}))
+            moderator.inbound_queue.put_nowait(Event(type="READING_DONE", payload={"reading_id": reading_id}))
             await watch(1.5)
             late_statuses = [m["payload"].get("text") for m in seen if m.get("type") == "UPDATE_STATUS"]
             self.assertIn("⏳ 5 Seconds to Buzz...", late_statuses)
@@ -380,6 +399,7 @@ class ModeratorControlTests(unittest.IsolatedAsyncioTestCase):
             use_audio=True,
             initial_bank=[{"tossup_text": "Question " * 20, "tossup_answer": "Answer"}],
         )
+        moderator.online_mode = True  # online rooms keep the 5-second window
         moderator.state.transition_to(GameState.READING_TOSSUP)
 
         # Both paces are compressed so the read window is a fraction of a second: the
@@ -394,7 +414,10 @@ class ModeratorControlTests(unittest.IsolatedAsyncioTestCase):
                     while True:
                         message = await asyncio.wait_for(moderator.outbound_queue.get(), 3.0)
                         if message.get("type") == "START_READING":
-                            moderator.inbound_queue.put_nowait(Event(type="READING_DONE", payload={}))
+                            moderator.inbound_queue.put_nowait(Event(
+                                type="READING_DONE",
+                                payload={"reading_id": message["payload"].get("reading_id")},
+                            ))
                             return
 
                 async def collect(seconds):
@@ -447,6 +470,7 @@ class ModeratorControlTests(unittest.IsolatedAsyncioTestCase):
             use_audio=True,
             initial_bank=[{"tossup_text": "Question", "tossup_answer": "Answer"}],
         )
+        moderator.online_mode = True  # online rooms keep the 5-second window
         moderator.state.transition_to(GameState.READING_TOSSUP)
 
         with patch.object(main, "MIN_READ_SECONDS", 0.2), patch.object(main, "READ_WATCHDOG_MIN_SECONDS", 0.3), patch.object(
@@ -472,12 +496,13 @@ class ModeratorControlTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("⏳ 5 Seconds to Buzz...", statuses)
         self.assertIn(READ_TIMEOUT_WARNING, statuses)
 
-    async def test_tossup_talk_window_is_four_seconds(self):
-        """The mic window a player is given to speak must be the configured 4 seconds."""
+    async def test_tossup_talk_window_is_four_seconds_in_online_rooms(self):
+        """The online mic window a player is given to speak is the configured 4 seconds."""
         moderator = ScienceBowlModerator(
             use_audio=True,
             initial_bank=[{"tossup_text": "Question", "tossup_answer": "Answer"}],
         )
+        moderator.online_mode = True
         moderator.state.transition_to(GameState.READING_TOSSUP)
         patched = [patch.object(main, key, value) for key, value in NO_READ_GUARD.items()]
         for item in patched:
@@ -491,11 +516,13 @@ class ModeratorControlTests(unittest.IsolatedAsyncioTestCase):
                 message = await asyncio.wait_for(moderator.outbound_queue.get(), 3.0)
                 kind = message.get("type")
                 if kind == "START_READING":
-                    moderator.inbound_queue.put_nowait(Event(type="READING_DONE", payload={}))
-                    moderator.inbound_queue.put_nowait(Event(type="BUZZ", payload={"team": "Team A"}))
-                elif kind == "BUZZ":
-                    # Confirm the reader is done so the loop reaches the answer window.
-                    moderator.inbound_queue.put_nowait(Event(type="READING_DONE", payload={}))
+                    moderator.inbound_queue.put_nowait(Event(
+                        type="READING_DONE",
+                        payload={"reading_id": message["payload"].get("reading_id")},
+                    ))
+                    moderator.inbound_queue.put_nowait(Event(
+                        type="BUZZ", payload={"team": "Team A"}, role="player"
+                    ))
                 elif kind == "START_LISTENING":
                     return message
 
@@ -700,6 +727,66 @@ class ModeratorControlTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.gather(task, return_exceptions=True)
 
 
+    async def test_in_person_ai_tossup_is_untimed_and_has_no_re_read(self):
+        """The AI station has no tossup or answer clock, and no re-read control."""
+        moderator = ScienceBowlModerator(
+            use_audio=True,
+            initial_bank=[{"tossup_text": "Question", "tossup_answer": "Answer"}],
+        )
+        moderator.state.transition_to(GameState.READING_TOSSUP)
+        patched = [patch.object(main, key, value) for key, value in NO_READ_GUARD.items()]
+        for item in patched:
+            item.start()
+        self.addCleanup(lambda: [item.stop() for item in patched])
+        task = asyncio.create_task(moderator._handle_tossup_attempt(moderator.question_bank[0]))
+
+        try:
+            await self._next_of_type(moderator, "START_READING")
+            moderator.inbound_queue.put_nowait(Event(type="READING_DONE", payload={}))
+
+            seen = []
+            while not any(message.get("type") == "TOSSUP_OPEN" for message in seen):
+                seen.append(await self._next_message(moderator))
+            texts = [m["payload"].get("text", "") for m in seen if m.get("type") == "UPDATE_STATUS"]
+            self.assertFalse(any("5 Seconds" in text for text in texts))
+            self.assertTrue(any("no tossup clock" in text for text in texts))
+            self.assertFalse(any(m.get("type") == "UI_STATE" and m["payload"].get("show") == "REREAD" for m in seen))
+
+            moderator.inbound_queue.put_nowait(Event(type="BUZZ", payload={"team": "Team A", "player": "A-1"}))
+            await self._next_of_type(moderator, "BUZZ")
+            await self._next_of_type(moderator, "START_READING")
+            moderator.inbound_queue.put_nowait(Event(type="READING_DONE", payload={}))
+
+            listening = await self._next_of_type(moderator, "START_LISTENING")
+            self.assertEqual(listening["payload"]["timeout"], 0)
+            self.assertTrue(listening["payload"]["untimed"])
+            self.assertIsNone(listening["payload"]["expires_at"])
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    async def test_ai_bossup_uses_the_ai_tossup_path_and_scores(self):
+        """The AI station's Bossup is the same rule set as the manual one."""
+        moderator = ScienceBowlModerator(use_audio=True)
+        moderator.state.transition_to(GameState.READING_TOSSUP)
+        self.assertTrue(moderator.state.handle_buzz("Team B", 0, True))
+        moderator._handle_tossup_attempt = AsyncMock(return_value=(
+            {"team": "Team B", "player": "B-1"}, True, False, "PLAYED", 1.0, "river",
+        ))
+
+        action = await moderator._handle_ai_bossup({
+            "bonus_text": "Name the river that flows through Paris.",
+            "bonus_answer": "The Seine",
+            "category": "GEOGRAPHY",
+        })
+
+        self.assertEqual(action, "PLAYED")
+        moderator._handle_tossup_attempt.assert_awaited_once()
+        self.assertEqual(moderator.state.team_b_score, 4)
+        self.assertEqual(moderator.match_log[-1]["Event_Type"], "BOSSUP")
+        self.assertEqual(moderator.match_log[-1]["Points"], 4)
+
+
 class JudgeFailureTests(unittest.IsolatedAsyncioTestCase):
     async def _wait_for(self, moderator, message_type, predicate=None, timeout=5.0):
         deadline = asyncio.get_running_loop().time() + timeout
@@ -774,7 +861,7 @@ class JudgeFailureTests(unittest.IsolatedAsyncioTestCase):
         try:
             await self._wait_for(moderator, "UI_STATE", lambda payload: payload.get("show") == "TOSSUP")
             moderator.inbound_queue.put_nowait(Event(type="MANUAL_START_TOSSUP", payload={}))
-            await self._wait_for_status(moderator, "5 seconds to buzz")
+            await self._wait_for_status(moderator, "buzzes are live")
             moderator.inbound_queue.put_nowait(Event(type="BUZZ", payload={"team": "Team A", "player": "A-1"}))
 
             await self._wait_for_status(moderator, "not scored")
@@ -806,7 +893,7 @@ class JudgeFailureTests(unittest.IsolatedAsyncioTestCase):
         try:
             await self._wait_for(moderator, "UI_STATE", lambda payload: payload.get("show") == "TOSSUP")
             moderator.inbound_queue.put_nowait(Event(type="MANUAL_START_TOSSUP", payload={}))
-            await self._wait_for_status(moderator, "5 seconds to buzz")
+            await self._wait_for_status(moderator, "buzzes are live")
             moderator.inbound_queue.put_nowait(Event(type="BUZZ", payload={"team": "Team A", "player": "A-1"}))
             await self._wait_for(moderator, "UI_STATE", lambda payload: payload.get("show") == "BONUS")
             moderator.inbound_queue.put_nowait(Event(type="MANUAL_START_BONUS", payload={}))

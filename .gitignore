@@ -15,9 +15,19 @@ __pycache__/
 # Local logs
 *.log
 
+# Browser tooling (Playwright/Tailwind)
+node_modules/
+test-results/
+playwright-report/
+
+# Local room recovery snapshots and generated packet output
+data/
+
 # Local Match Data & Analytics
 *.csv
 *.md
+!TESTING.md
+!CLAUDE.md
 agentic_speed_interrupt_stats.csv
 
 # OS generated files

@@ -227,8 +227,14 @@ async function bukCreateChallenge() {
   const readBonuses = bonusesEl ? Boolean(bonusesEl.checked) : true;
   const displayMode = displayEl && displayEl.value === 'audio-only' ? 'audio-only' : 'hybrid';
   try {
-    bukStatus('buk-captain-status', 'Uploading packet…');
+    bukStatus('buk-captain-status', 'Checking packet…');
     const bank = await bukParsePacketFile(file);
+    if (window.PacketPreflight) {
+      const report = await window.PacketPreflight.inspect(bank);
+      window.PacketPreflight.render(report, bukEl('buk-captain-preflight'));
+      if (!report.ok) throw new Error('Fix the packet errors before creating the challenge.');
+    }
+    bukStatus('buk-captain-status', 'Uploading packet…');
     const result = await bukApi('/api/challenges', {
       method: 'POST', body: JSON.stringify({ title, bank, readBonuses, displayMode }),
     });
@@ -765,6 +771,10 @@ async function bukSubmitToServer(typedAnswer, buzz, expired, outcome) {
     submitMs,
   };
   const isBonus = bukRun.question.phase === 'bonus';
+  // A lost response can be retried safely: the server stores this id with the run and
+  // returns the original verdict instead of grading the same question twice.
+  const submissionId = bukRun.activeSubmissionId || `${bukRun.code}:${bukRun.question.qIndex}:${bukRun.question.phase}:${Date.now()}:${Math.random().toString(36).slice(2, 10)}`;
+  bukRun.activeSubmissionId = submissionId;
   try {
     const result = await bukApi(`/api/challenges/${encodeURIComponent(bukRun.code)}/answer`, {
       method: 'POST',
@@ -776,6 +786,7 @@ async function bukSubmitToServer(typedAnswer, buzz, expired, outcome) {
         timing,
         expired: Boolean(expired),
         outcome,
+        submissionId,
       }),
     });
     bukRun.records.push({ qIndex: bukRun.question.qIndex, phase: bukRun.question.phase, buzz: isBonus ? null : buzz, typedAnswer, verdict: result.verdict, correct: result.correct, answer: result.answer });
@@ -808,6 +819,7 @@ async function bukSubmitToServer(typedAnswer, buzz, expired, outcome) {
 }
 
 function bukAdvance(next) {
+  bukRun.activeSubmissionId = null;
   const nextBtn = bukEl('buk-next-btn');
   if (!next || next.done) {
     // The packet is over, but the member stays on the final answer and its feedback. The

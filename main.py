@@ -135,7 +135,7 @@ class ScienceBowlModerator:
         # Broadcast to player stations while the moderator's station is the one speaking.
         self.moderator_reading = {"active": False, "kind": None}
         self.answer_audio_open = False
-        self.ui_state = {"show": "NONE", "overrides": False, "can_override": False}
+        self.ui_state = {"show": "NONE", "overrides": False, "can_override": False, "bossup": False}
         # The manual-reader HUD is driven by phase events and explicit buzzpoint marks.
         # Keeping the last phase lets a reconnecting owner station rebuild its clocks.
         self.manual_phase = {"phase": "IDLE", "seconds": None, "started_at": None}
@@ -144,6 +144,117 @@ class ScienceBowlModerator:
         self.manual_buzzpoint = ""
         self.manual_after_read = False
         self.manual_question = {}
+        # The most recently staged question (preview or live), used by recovery snapshots.
+        self.current_question_payload = {}
+
+    def snapshot(self) -> dict:
+        """Serialize the recoverable match state. No live coroutine objects are included."""
+        question = dict(self.manual_question) if self.manual_question else dict(self.current_question_payload)
+        if not question and self.question_bank and 0 <= self.current_q_idx < len(self.question_bank):
+            q_data = self.question_bank[self.current_q_idx]
+            question = {
+                "phase": "TOSSUP",
+                "raw_text": str(q_data.get("tossup_text", "")),
+                "answer": str(q_data.get("tossup_answer", "")),
+                "category": str(q_data.get("category", "GENERAL")),
+                "options": q_data.get("tossup_options", []),
+                "visual": bool(q_data.get("tossup_visual", False)),
+                "preview": True,
+            }
+        return {
+            "version": 1,
+            "saved_at": time.time(),
+            "mode": "online" if self.online_mode else ("in_person_ai" if not self.manual_reader else "in_person"),
+            "manual_reader": bool(self.manual_reader),
+            "online_mode": bool(self.online_mode),
+            "question_bank": [dict(item) for item in self.question_bank],
+            "current_q_idx": int(self.current_q_idx),
+            "question": question,
+            "phase": self.state.current_state.name,
+            "scores": {"a": int(self.state.team_a_score), "b": int(self.state.team_b_score)},
+            "match_log": [dict(row) for row in self.match_log],
+            "ui_state": dict(self.ui_state),
+            "manual_phase": dict(self.manual_phase),
+            "manual_read_complete": bool(self.manual_read_complete),
+            "manual_buzzpoint": self.manual_buzzpoint,
+            "manual_after_read": bool(self.manual_after_read),
+            "match_complete_notified": bool(self.match_complete_notified),
+            "match_complete_question_count": self.match_complete_question_count,
+            "match_ended_by_user": bool(self.match_ended_by_user),
+            "custom_teams": dict(self.custom_teams),
+            "custom_roster": dict(self.custom_roster),
+        }
+
+    def recovery_payload(self) -> dict:
+        """The state a reconnecting browser needs, without the answer-bearing packet."""
+        snapshot = self.snapshot()
+        return {
+            "phase": snapshot["phase"],
+            "question": snapshot["question"],
+            "scores": snapshot["scores"],
+            "log": snapshot["match_log"],
+            "ui_state": snapshot["ui_state"],
+            "manual_phase": snapshot["manual_phase"],
+            "question_index": snapshot["current_q_idx"],
+            "question_count": len(snapshot["question_bank"]),
+            "match_complete": snapshot["match_complete_notified"],
+            "roster": {
+                "teams": snapshot["custom_teams"],
+                "players": snapshot["custom_roster"],
+            },
+        }
+
+    def restore_snapshot(self, data: dict) -> None:
+        """Restore the durable parts of a match after a process restart."""
+        bank = data.get("question_bank")
+        if bank:
+            self.question_bank = validate_question_bank(bank)
+        try:
+            self.current_q_idx = max(0, min(int(data.get("current_q_idx", 0)), len(self.question_bank)))
+        except (TypeError, ValueError):
+            self.current_q_idx = 0
+        self.match_log = [dict(row) for row in data.get("match_log", []) if isinstance(row, dict)]
+        scores = data.get("scores") if isinstance(data.get("scores"), dict) else {}
+        try:
+            self.state.team_a_score = int(scores.get("a", 0))
+            self.state.team_b_score = int(scores.get("b", 0))
+        except (TypeError, ValueError):
+            self.state.team_a_score = 0
+            self.state.team_b_score = 0
+        try:
+            self.state.question_number = max(1, int(self.current_q_idx) + 1)
+        except (TypeError, ValueError):
+            self.state.question_number = 1
+        phase_name = data.get("phase")
+        try:
+            restored_phase = GameState[str(phase_name)]
+        except (KeyError, TypeError):
+            restored_phase = GameState.IDLE
+        # A restart cannot resume a coroutine that was waiting on a live read. Restore the
+        # last durable question and put the HUD back on a startable toss-up instead of
+        # claiming a read/clock is still running.
+        if restored_phase in {
+            GameState.READING_TOSSUP, GameState.TOSSUP_BUZZED,
+            GameState.WAITING_RECOGNITION, GameState.LISTENING_TOSSUP_ANSWER,
+            GameState.EVALUATING_TOSSUP, GameState.READING_BONUS,
+            GameState.BONUS_CONFERRING, GameState.EVALUATING_BONUS,
+        }:
+            restored_phase = GameState.IDLE
+        self.state.transition_to(restored_phase)
+        self.manual_phase = dict(data.get("manual_phase") or {"phase": "IDLE", "seconds": None, "started_at": None})
+        if self.manual_phase.get("phase") in {"READING", "ANSWERING", "BONUS_READY", "BONUS_READ", "BONUS_CONFER"}:
+            self.manual_phase = {"phase": "IDLE", "seconds": None, "started_at": None}
+        self.manual_question = dict(data.get("question") or {})
+        self.current_question_payload = dict(self.manual_question)
+        self.ui_state = dict(data.get("ui_state") or {"show": "TOSSUP" if self.question_bank else "NONE", "overrides": False, "can_override": False, "bossup": False})
+        self.manual_read_complete = bool(data.get("manual_read_complete", False))
+        self.manual_buzzpoint = str(data.get("manual_buzzpoint", "") or "")
+        self.manual_after_read = bool(data.get("manual_after_read", False))
+        self.match_complete_notified = bool(data.get("match_complete_notified", False))
+        self.match_complete_question_count = data.get("match_complete_question_count")
+        self.match_ended_by_user = bool(data.get("match_ended_by_user", False))
+        self.custom_teams = dict(data.get("custom_teams") or {})
+        self.custom_roster = dict(data.get("custom_roster") or {})
 
     @property
     def current_reading_id(self):
@@ -214,14 +325,19 @@ class ScienceBowlModerator:
         kind = "OPEN_BUZZ" if opened else "CLOSE_BUZZ"
         await self.outbound_queue.put({"type": kind, "payload": {"team": self.online_buzz_team, "captain_only": self.online_buzz_captain_only}})
 
-    async def _set_ui_state(self, show: str, overrides: bool = False):
+    async def _set_ui_state(self, show: str, overrides: bool = False, bossup: bool = False):
         """Broadcast which moderator control is armed, and remember it.
 
         Keeping the last state lets a moderator who reconnects (team change, dropped
         socket) be re-armed instead of facing a HUD with no usable start control.
         """
         can_override = show in ("TOSSUP", "BONUS") and self._last_logged_question_number() is not None
-        self.ui_state = {"show": show, "overrides": bool(overrides), "can_override": can_override}
+        self.ui_state = {
+            "show": show,
+            "overrides": bool(overrides),
+            "can_override": can_override,
+            "bossup": bool(bossup),
+        }
         await self.outbound_queue.put({"type": "UI_STATE", "payload": dict(self.ui_state)})
 
     async def _announce_judge_unavailable(self, message: str, reason: str = ""):
@@ -232,17 +348,21 @@ class ScienceBowlModerator:
         await self.outbound_queue.put({"type": "JUDGE_UNAVAILABLE", "payload": payload})
         await self.outbound_queue.put({"type": "UPDATE_STATUS", "payload": {"text": message}})
 
-    async def _advance_unjudged(self, team: str, player: str, buzzpoint: str, buzz_time: float, reason: str = ""):
-        """Record a no-score question and move on; a judge outage must not become a neg."""
-        await self.log_event("UNJUDGED", team or "None", player or "None", None, 0, buzzpoint, buzz_time)
-        await self._announce_judge_unavailable(JUDGE_UNAVAILABLE_WARNING, reason)
-        await self.outbound_queue.put({"type": "UPDATE_SCORE", "payload": {"score_a": self.state.team_a_score, "score_b": self.state.team_b_score}})
+    async def _finish_question_and_advance(self):
+        """Advance after a scored question and mirror the authoritative log."""
         self.state.next_question()
         self.current_q_idx += 1
         await self.outbound_queue.put({"type": "SYNC_LOG", "payload": {"log": self.match_log}})
         self.answering_user_id = None
         self.answer_audio_open = False
         await asyncio.sleep(2)
+
+    async def _advance_unjudged(self, team: str, player: str, buzzpoint: str, buzz_time: float, reason: str = ""):
+        """Record a no-score question and move on; a judge outage must not become a neg."""
+        await self.log_event("UNJUDGED", team or "None", player or "None", None, 0, buzzpoint, buzz_time)
+        await self._announce_judge_unavailable(JUDGE_UNAVAILABLE_WARNING, reason)
+        await self.outbound_queue.put({"type": "UPDATE_SCORE", "payload": {"score_a": self.state.team_a_score, "score_b": self.state.team_b_score}})
+        await self._finish_question_and_advance()
 
     async def _transcribe_with_judge(self, b64_audio: str) -> str:
         if not self.judge:
@@ -408,7 +528,7 @@ class ScienceBowlModerator:
         self.answer_audio_open = False
         self.answering_user_id = None
         self.moderator_reading = {"active": False, "kind": None}
-        self.ui_state = {"show": "NONE", "overrides": False, "can_override": False}
+        self.ui_state = {"show": "NONE", "overrides": False, "can_override": False, "bossup": False}
 
         await self.outbound_queue.put({"type": "UPDATE_SCORE", "payload": {"score_a": score_a, "score_b": score_b}})
         await self.outbound_queue.put({"type": "SYNC_LOG", "payload": {"log": [dict(row) for row in self.match_log]}})
@@ -607,8 +727,10 @@ class ScienceBowlModerator:
                     if column == "TOSSUP" and "TOSSUP" in entry.get("Event_Type", ""):
                         tokens = new_val.split()
                         if len(tokens) >= 2:
-                            player_str = tokens[0]       # E.g., "P1"
-                            score_str = tokens[1].upper() # E.g., "+4", "-4", or "X"
+                            # The cell renders "<player> <points>"; a roster name may
+                            # contain spaces, so the score is the last token.
+                            player_str = " ".join(tokens[:-1])
+                            score_str = tokens[-1].upper()
                             
                             entry["Player"] = player_str
                             
@@ -624,20 +746,25 @@ class ScienceBowlModerator:
                         if "Correct" in entry:
                             entry["Correct"] = entry["Points"] > 0
                             
-                    # --- BONUS EDIT LOGIC ---
-                    elif column == "BONUS" and entry.get("Event_Type") == "BONUS":
+                    # --- BONUS / BOSSUP EDIT LOGIC ---
+                    elif column == "BONUS" and entry.get("Event_Type") in ("BONUS", "BOSSUP"):
                         tokens = new_val.split()
-                        if len(tokens) >= 1:
-                            score_str = tokens[0].upper() # E.g., "10", "0", or "X"
-                            
-                            if score_str == 'X':
-                                entry["Points"] = 0
+                        if entry.get("Event_Type") == "BOSSUP":
+                            # A bossup cell shows "P1 +4" / "P1 -4" / "P1 X".
+                            if len(tokens) >= 2:
+                                entry["Player"] = " ".join(tokens[:-1])
+                                score_str = tokens[-1].upper()
                             else:
-                                try:
-                                    entry["Points"] = int(score_str.replace('+', ''))
-                                except ValueError:
-                                    entry["Points"] = 0
-                                    
+                                score_str = ""
+                        else:
+                            score_str = tokens[0].upper() if tokens else ""
+                        if score_str == 'X':
+                            entry["Points"] = 0
+                        else:
+                            try:
+                                entry["Points"] = int(score_str.replace('+', ''))
+                            except ValueError:
+                                entry["Points"] = 0
                         entry["Edited"] = True
                         if "Correct" in entry:
                             entry["Correct"] = entry["Points"] > 0
@@ -758,7 +885,7 @@ class ScienceBowlModerator:
 
     def _camera_window_open(self) -> bool:
         if self.manual_reader:
-            return self.manual_phase.get("phase") in ("READING", "BUZZ_WINDOW")
+            return self.manual_phase.get("phase") == "READING"
         return bool(self.camera_read_active)
 
     def _set_camera_window(self, active: bool):
@@ -798,7 +925,7 @@ class ScienceBowlModerator:
         payload.update(extra)
         self.manual_phase = payload
         if self.vision is not None:
-            self.vision.set_armed(bool(self.camera_buzz_enabled and phase in ("READING", "BUZZ_WINDOW")))
+            self.vision.set_armed(bool(self.camera_buzz_enabled and phase == "READING"))
         await self.outbound_queue.put({"type": "MANUAL_PHASE", "payload": dict(payload)})
 
     def _drop_stale_manual_events(self) -> None:
@@ -814,7 +941,7 @@ class ScienceBowlModerator:
             except asyncio.QueueEmpty:
                 break
             evt_type = event.type.name if hasattr(event.type, "name") else str(event.type)
-            if evt_type not in ("BUZZ", "LOG_BUZZPOINT", "FORCE_JUDGMENT", "MANUAL_READ_DONE", "DEAD_TOSSUP"):
+            if evt_type not in ("BUZZ", "LOG_BUZZPOINT", "FORCE_JUDGMENT", "MANUAL_READ_DONE", "DEAD_TOSSUP") and evt_type not in MANUAL_START_EVENTS:
                 kept.append(event)
         for event in kept:
             self.inbound_queue.put_nowait(event)
@@ -830,8 +957,13 @@ class ScienceBowlModerator:
         options = q_data.get(options_field, []) or []
         return text, answer, options, bool(q_data.get(visual_field, False))
 
-    async def _handle_manual_tossup_attempt(self, q_data, allowed_team=None, skip_read=False):
-        """One tossup with a human reader, a click-to-buzz player, and a marked buzzpoint."""
+    async def _handle_manual_tossup_attempt(self, q_data, allowed_team=None, rebound=False, read_complete=None):
+        """One tossup with a human reader, a click-to-buzz player, and a marked buzzpoint.
+
+        In-person tossups are untimed: buzzes stay open while the moderator reads and
+        the verdict ends the question. The only countdown in this mode is the bonus
+        confer clock. A rebound reopens the question for the other team without a clock.
+        """
         self._drop_stale_manual_events()
         tossup_text, tossup_answer, options, visual = self._manual_read_text(q_data)
         category = str(q_data.get("category", "GENERAL") or "GENERAL").strip()
@@ -847,9 +979,12 @@ class ScienceBowlModerator:
         self.state.transition_to(GameState.READING_TOSSUP)
         self.manual_read_started = asyncio.get_running_loop().time()
         self.manual_dead_action = False
-        self.manual_read_complete = bool(skip_read)
-        self.manual_buzzpoint = "Full Read" if skip_read else ""
-        self.manual_after_read = bool(skip_read)
+        if not rebound:
+            self.manual_read_complete = False
+        elif read_complete is not None:
+            self.manual_read_complete = bool(read_complete)
+        self.manual_buzzpoint = ""
+        self.manual_after_read = False
 
         await self.outbound_queue.put({"type": "UPDATE_QUESTION", "payload": {
             "text": tossup_text if tossup_text else "[WARNING: PYTHON MEMORY HAS NO TEXT FOR THIS QUESTION]",
@@ -863,20 +998,17 @@ class ScienceBowlModerator:
             "allowed_team": allowed_team,
         }})
 
-        if skip_read:
-            await self._set_manual_phase("BUZZ_WINDOW", 5.0)
-            await self.outbound_queue.put({"type": "UPDATE_STATUS", "payload": {"text": "⏳ 5 Seconds to Buzz..."}})
-        else:
-            await self._set_manual_phase("READING", None)
-            await self.outbound_queue.put({"type": "UPDATE_STATUS", "payload": {"text": "🔊 Read the tossup aloud. Buzzes are live; press Dead when the question dies."}})
+        await self._set_manual_phase("READING", None)
+        status = (
+            f"🔊 {allowed_team or 'The other team'} may buzz. No clock — press Dead when the question dies."
+            if rebound else
+            "🔊 Read the tossup aloud. Buzzes are live; press Dead when the question dies."
+        )
+        await self.outbound_queue.put({"type": "UPDATE_STATUS", "payload": {"text": status}})
 
-        deadline = asyncio.get_running_loop().time() + 5.0 if skip_read else None
         buzz_event = None
         while True:
-            if deadline is not None and asyncio.get_running_loop().time() >= deadline:
-                await self._set_manual_phase("IDLE")
-                return None, False, False, False, 0.0, ""
-            event = await self.tossup_session.wait_for_event(0.25 if deadline is not None else 0.5)
+            event = await self.tossup_session.wait_for_event(0.5)
             if event is None or event is self.tossup_session.HANDLED:
                 continue
             evt_type = event.type.name if hasattr(event.type, "name") else str(event.type)
@@ -910,7 +1042,7 @@ class ScienceBowlModerator:
         self.state.transition_to(GameState.LISTENING_TOSSUP_ANSWER)
         await self.outbound_queue.put({"type": "BUZZ", "payload": {"team": team, "player": player, "raw_team": raw_team, "raw_player": raw_player, "after_read": self.manual_after_read, "source": str(buzz_event.payload.get("source", "manual"))}})
         await self.outbound_queue.put({"type": "UPDATE_STATUS", "payload": {"text": f"🎯 BUZZ: {player} ({team}) — mark the buzzpoint, then judge the answer."}})
-        await self._set_manual_phase("ANSWERING", ANSWER_WINDOW_SECONDS, buzzpoint=self.manual_buzzpoint, after_read=self.manual_after_read)
+        await self._set_manual_phase("ANSWERING", None, buzzpoint=self.manual_buzzpoint, after_read=self.manual_after_read)
 
         correct = None
         while correct is None:
@@ -1005,6 +1137,89 @@ class ScienceBowlModerator:
             if evt_type == "FORCE_JUDGMENT":
                 await self._set_manual_phase("IDLE", team=team)
                 return bool(event.payload.get("correct")), False
+
+    async def _handle_bossup(self, q_data, attempt_handler):
+        """Play this question's bonus as a tossup: both teams may buzz.
+
+        A bossup replaces the bonus for this question. It is read with the bonus text
+        and graded with tossup scoring (+4, or -4 on an interrupt); a wrong answer
+        keeps the other team's chance, with no clock, until the question is won or
+        marked dead. No bonus follows. ``attempt_handler`` is the station's tossup
+        implementation, so manual and AI in-person play share one rule set.
+        """
+        bossup_data = {
+            "tossup_text": q_data.get("bonus_text", ""),
+            "tossup_answer": q_data.get("bonus_answer", ""),
+            "tossup_options": q_data.get("bonus_options", []),
+            "tossup_visual": q_data.get("bonus_visual", False),
+            "category": q_data.get("category", "GENERAL"),
+        }
+        if not str(bossup_data["tossup_text"]).strip():
+            return "EMPTY"
+
+        answer_text = str(q_data.get("bonus_answer", "")).strip()
+        allowed_team = None
+        first_interrupt = None
+        attempted = set()
+        while True:
+            if allowed_team is None:
+                result = await attempt_handler(bossup_data)
+            elif self.manual_reader:
+                result = await attempt_handler(
+                    bossup_data, allowed_team=allowed_team, rebound=True,
+                    read_complete=not first_interrupt,
+                )
+            else:
+                result = await attempt_handler(
+                    bossup_data, allowed_team=allowed_team, skip_read=not first_interrupt
+                )
+            payload, correct, is_interrupt, action, buzz_time, buzz_text = result
+            if action in ("FORCE_RESET_STATE", "CHALLENGE"):
+                return action
+            if payload and correct is None:
+                # A judge outage is not a wrong answer: log it unjudged and stop.
+                await self.log_event("UNJUDGED", payload["team"], payload["player"], None, 0, buzz_text, buzz_time)
+                await self._announce_judge_unavailable(
+                    JUDGE_UNAVAILABLE_WARNING, payload.get("judge_unavailable", "")
+                )
+                break
+            if payload and correct:
+                self.state.apply_tossup_points(True)
+                await self.log_event("BOSSUP", payload["team"], payload["player"], True, 4, buzz_text, buzz_time)
+                await self.outbound_queue.put({"type": "UPDATE_STATUS", "payload": {"text": f"✅ Bossup correct! +4 to {payload['team']}."}})
+                break
+            if payload:
+                self.state.apply_tossup_points(False)
+                penalty = -4 if is_interrupt else 0
+                await self.log_event("BOSSUP", payload["team"], payload["player"], False, penalty, buzz_text, buzz_time)
+                attempted.add(payload["team"])
+                first_interrupt = is_interrupt
+                other_team = "Team B" if payload["team"] == "Team A" else "Team A"
+                if self.online_mode or other_team in attempted:
+                    message = (
+                        f"❌ Bossup NEG! {penalty} to {payload['team']}. The answer is {answer_text}."
+                        if penalty < 0 else
+                        f"❌ Bossup incorrect. The answer is {answer_text}."
+                    )
+                    await self.outbound_queue.put({"type": "UPDATE_STATUS", "payload": {"text": message}})
+                    break
+                # No rebound clock in person: the other team may buzz until the
+                # question is answered or the operator marks it dead.
+                allowed_team = other_team
+                await self.outbound_queue.put({"type": "UPDATE_STATUS", "payload": {"text": f"❌ Bossup incorrect. {other_team} may buzz — no clock."}})
+                continue
+            await self.log_event("DEAD_TOSSUP", "None", "None", False, 0, "Dead", 0.0)
+            await self.outbound_queue.put({"type": "UPDATE_STATUS", "payload": {"text": f"💀 Bossup dead. The answer is {answer_text}."}})
+            break
+
+        await self.outbound_queue.put({"type": "UPDATE_SCORE", "payload": {"score_a": self.state.team_a_score, "score_b": self.state.team_b_score}})
+        return "PLAYED"
+
+    async def _handle_manual_bossup(self, q_data):
+        return await self._handle_bossup(q_data, self._handle_manual_tossup_attempt)
+
+    async def _handle_ai_bossup(self, q_data):
+        return await self._handle_bossup(q_data, self._handle_tossup_attempt)
 
     async def _handle_tossup_attempt(self, q_data, allowed_team=None, skip_read=False):
         tossup_text = str(q_data.get('tossup_text', '')).strip()
@@ -1113,45 +1328,85 @@ class ScienceBowlModerator:
             await self._set_moderator_reading(False)
 
         if not buzz_event:
-            await self.outbound_queue.put({"type": "UPDATE_STATUS", "payload": {"text": "⏳ 5 Seconds to Buzz..."}})
-            if read_warning:
-                # The buzz window still opens so the match continues, but the moderator
-                # must know why no question was heard.
-                await self.outbound_queue.put({"type": "UPDATE_STATUS", "payload": {"text": read_warning}})
-            start_time = asyncio.get_running_loop().time() 
-            try:
+            if not self.online_mode:
+                # In-person play is operator driven: the tossup has no buzz-window
+                # countdown. Buzzing stays open until a team buzzes or the operator
+                # ends the question; the only clock in this mode is the bonus confer.
+                if read_warning:
+                    await self.outbound_queue.put({"type": "UPDATE_STATUS", "payload": {"text": read_warning}})
+                await self.outbound_queue.put({"type": "UPDATE_STATUS", "payload": {"text": "🔊 Buzzes are live — no tossup clock. Press Dead tossup if it dies."}})
+                await self.outbound_queue.put({"type": "TOSSUP_OPEN", "payload": {"manual": False}})
+                start_time = asyncio.get_running_loop().time()
                 while True:
-                    elapsed = asyncio.get_running_loop().time() - start_time
-                    remaining = 5.0 - elapsed
-                    if remaining <= 0:
-                        raise asyncio.TimeoutError()
-
-                    event = await self.tossup_session.wait_for_event(remaining)
-                    if event is None:
-                        raise asyncio.TimeoutError()
-                    if event is self.tossup_session.HANDLED:
+                    event = await self.tossup_session.wait_for_event(0.5)
+                    if event is None or event is self.tossup_session.HANDLED:
                         continue
                     evt_type = event.type.name if hasattr(event.type, 'name') else str(event.type)
-
                     if evt_type == "FORCE_RESET_STATE":
                         self._set_camera_window(False)
-                        await self._set_online_buzz_window(False)
+                        await self.outbound_queue.put({"type": "TOSSUP_CLOSED", "payload": {}})
                         return None, False, False, True, 0.0, ""
-                    elif evt_type == "BUZZ":
+                    if evt_type == "CHALLENGE":
+                        self._set_camera_window(False)
+                        await self.outbound_queue.put({"type": "TOSSUP_CLOSED", "payload": {}})
+                        return None, False, False, "CHALLENGE", 0.0, ""
+                    if evt_type == "DEAD_TOSSUP":
+                        self.manual_dead_action = True
+                        self._set_camera_window(False)
+                        await self.outbound_queue.put({"type": "TOSSUP_CLOSED", "payload": {}})
+                        await self.outbound_queue.put({"type": "UPDATE_STATUS", "payload": {"text": "💀 Tossup dead — no buzz."}})
+                        return None, False, False, False, 0.0, ""
+                    if evt_type == "BUZZ":
                         team = event.payload.get('team', 'Unknown')
                         if allowed_team and team != allowed_team:
                             continue
-                        if self.online_mode and event.role not in ("owner", "player"):
+                        if event.role not in (None, "owner"):
                             continue
-                        if self.state.handle_buzz(team, 0, False): 
+                        if self.state.handle_buzz(team, 0, False):
                             buzz_event = event
-                            buzz_time = asyncio.get_running_loop().time() - start_time 
-                            await self._set_online_buzz_window(False)
+                            buzz_time = asyncio.get_running_loop().time() - start_time
+                            await self.outbound_queue.put({"type": "TOSSUP_CLOSED", "payload": {}})
                             break
-            except asyncio.TimeoutError:
-                self._set_camera_window(False)
-                await self._set_online_buzz_window(False)
-                return None, False, False, False, 0.0, ""
+            else:
+                await self.outbound_queue.put({"type": "UPDATE_STATUS", "payload": {"text": "⏳ 5 Seconds to Buzz..."}})
+                if read_warning:
+                    # The buzz window still opens so the match continues, but the moderator
+                    # must know why no question was heard.
+                    await self.outbound_queue.put({"type": "UPDATE_STATUS", "payload": {"text": read_warning}})
+                start_time = asyncio.get_running_loop().time() 
+                try:
+                    while True:
+                        elapsed = asyncio.get_running_loop().time() - start_time
+                        remaining = 5.0 - elapsed
+                        if remaining <= 0:
+                            raise asyncio.TimeoutError()
+
+                        event = await self.tossup_session.wait_for_event(remaining)
+                        if event is None:
+                            raise asyncio.TimeoutError()
+                        if event is self.tossup_session.HANDLED:
+                            continue
+                        evt_type = event.type.name if hasattr(event.type, 'name') else str(event.type)
+
+                        if evt_type == "FORCE_RESET_STATE":
+                            self._set_camera_window(False)
+                            await self._set_online_buzz_window(False)
+                            return None, False, False, True, 0.0, ""
+                        elif evt_type == "BUZZ":
+                            team = event.payload.get('team', 'Unknown')
+                            if allowed_team and team != allowed_team:
+                                continue
+                            if self.online_mode and event.role not in ("owner", "player"):
+                                continue
+                            if self.state.handle_buzz(team, 0, False): 
+                                buzz_event = event
+                                buzz_time = asyncio.get_running_loop().time() - start_time 
+                                await self._set_online_buzz_window(False)
+                                break
+                except asyncio.TimeoutError:
+                    self._set_camera_window(False)
+                    await self._set_online_buzz_window(False)
+                    return None, False, False, False, 0.0, ""
 
         self._set_camera_window(False)
         raw_team = buzz_event.payload.get('team', 'Unknown Team')
@@ -1214,7 +1469,39 @@ class ScienceBowlModerator:
                 self.read_session.current_reading_id = None
         
         spoken_answer = ""
-        if self.use_audio:
+        if self.use_audio and not self.online_mode:
+            # In-person answers are judged when the operator submits them, not when a
+            # clock expires. The station records until Submit answer is pressed, so no
+            # answer countdown is shown (and no rebound follows a wrong answer).
+            self.answer_audio_open = True
+            await self.outbound_queue.put({
+                "type": "START_LISTENING",
+                "payload": {"timeout": 0, "untimed": True, "expires_at": None},
+            })
+            try:
+                while True:
+                    reply = await self.tossup_session.wait_for_event(0.5)
+                    if reply is None or reply is self.tossup_session.HANDLED:
+                        continue
+                    evt_type = reply.type.name if hasattr(reply.type, 'name') else str(reply.type)
+                    if evt_type == "FORCE_RESET_STATE":
+                        return None, False, False, True, 0.0, ""
+                    if evt_type == "CHALLENGE":
+                        return None, False, False, "CHALLENGE", 0.0, ""
+                    if evt_type == "ANSWER_AUDIO":
+                        self.answer_audio_open = False
+                        await self.outbound_queue.put({"type": "UPDATE_STATUS", "payload": {"text": "⏳ Transcribing Tossup..."}})
+                        b64_audio = reply.payload.get("audio_data", "")
+                        try:
+                            spoken_answer = await self._transcribe_with_judge(b64_audio)
+                        except JudgeUnavailable as exc:
+                            judge_failure = str(exc)
+                        else:
+                            await self.outbound_queue.put({"type": "UPDATE_STATUS", "payload": {"text": f"🗣️ Heard: '{spoken_answer}'"}})
+                        break
+            finally:
+                self.answer_audio_open = False
+        elif self.use_audio:
             current_sys_time = time.time()
             self.answer_audio_open = True
             await self.outbound_queue.put({
@@ -1303,6 +1590,15 @@ class ScienceBowlModerator:
                     await self.outbound_queue.put({"type": "UPDATE_STATUS", "payload": {"text": f"✅ Ready for Q{self.current_q_idx+1}. Click 'Start Tossup'"}})
                 
                     safe_preload_text = str(q_data.get('tossup_text', '')).strip()
+                    self.current_question_payload = {
+                        "phase": "TOSSUP",
+                        "raw_text": safe_preload_text,
+                        "answer": str(q_data.get('tossup_answer', '')).strip(),
+                        "category": str(q_data.get('category', 'GENERAL')),
+                        "options": q_data.get('tossup_options', []),
+                        "visual": bool(q_data.get('tossup_visual', False)),
+                        "preview": True,
+                    }
                     await self.outbound_queue.put({"type": "UPDATE_QUESTION", "payload": {
                         "text": safe_preload_text if safe_preload_text else "[WARNING: PYTHON MEMORY HAS NO TEXT FOR THIS QUESTION]", 
                         "raw_text": safe_preload_text,
@@ -1385,7 +1681,27 @@ class ScienceBowlModerator:
                         other_team = "Team B" if team == "Team A" else "Team A"
                         skip_rebound = False
                     
-                        if is_interrupt:
+                        if not self.online_mode:
+                            # In-person tossups keep the rebound chance but drop its
+                            # clock: the other team may buzz until the question is won
+                            # or the operator marks it dead.
+                            penalty = -4 if is_interrupt else 0
+                            await self.log_event("TOSSUP", team, payload['player'], False, penalty, buzz_text, buzz_time)
+                            await self.outbound_queue.put({"type": "UPDATE_STATUS", "payload": {"text": (
+                                f"❌ NEG! {penalty} to {team}. {other_team} may buzz — no clock."
+                                if is_interrupt else
+                                f"❌ Incorrect. {other_team} may buzz — no clock."
+                            )}})
+                            if self.manual_reader:
+                                payload2, correct2, is_int2, interrupt_action2, buzz_time2, buzz_text2 = await self._handle_manual_tossup_attempt(
+                                    q_data, allowed_team=other_team, rebound=True,
+                                    read_complete=not is_interrupt,
+                                )
+                            else:
+                                payload2, correct2, is_int2, interrupt_action2, buzz_time2, buzz_text2 = await self._handle_tossup_attempt(
+                                    q_data, allowed_team=other_team, skip_read=not is_interrupt
+                                )
+                        elif is_interrupt:
                             # Interrupt Penalty: -4 points and a pause for Moderator Override / Re-read
                             await self.log_event("TOSSUP", team, payload['player'], False, -4, buzz_text, buzz_time)
                             await self.outbound_queue.put({"type": "UPDATE_SCORE", "payload": {"score_a": self.state.team_a_score, "score_b": self.state.team_b_score}})
@@ -1420,10 +1736,7 @@ class ScienceBowlModerator:
                         
                             if not skip_rebound:
                                 await self._set_ui_state("NONE")
-                                if self.manual_reader:
-                                    payload2, correct2, is_int2, interrupt_action2, buzz_time2, buzz_text2 = await self._handle_manual_tossup_attempt(q_data, allowed_team=other_team)
-                                else:
-                                    payload2, correct2, is_int2, interrupt_action2, buzz_time2, buzz_text2 = await self._handle_tossup_attempt(q_data, allowed_team=other_team)
+                                payload2, correct2, is_int2, interrupt_action2, buzz_time2, buzz_text2 = await self._handle_tossup_attempt(q_data, allowed_team=other_team)
                         
                         else:
                             # Full Read (No Penalty): 0 points, opposing team immediately gets 5 seconds
@@ -1432,10 +1745,7 @@ class ScienceBowlModerator:
                         
                             await self._speak_and_wait("That is incorrect.")
                         
-                            if self.manual_reader:
-                                payload2, correct2, is_int2, interrupt_action2, buzz_time2, buzz_text2 = await self._handle_manual_tossup_attempt(q_data, allowed_team=other_team, skip_read=True)
-                            else:
-                                payload2, correct2, is_int2, interrupt_action2, buzz_time2, buzz_text2 = await self._handle_tossup_attempt(q_data, allowed_team=other_team, skip_read=True)
+                            payload2, correct2, is_int2, interrupt_action2, buzz_time2, buzz_text2 = await self._handle_tossup_attempt(q_data, allowed_team=other_team, skip_read=True)
 
                         # --- EVALUATE THE REBOUND ATTEMPT ---
                         if not skip_rebound:
@@ -1476,9 +1786,10 @@ class ScienceBowlModerator:
                                 await self._speak_and_wait(f"That is incorrect. The correct answer is {tossup_ans_text}.", moderator_only=True)
                             
                             else:
-                                await self.log_event("DEAD_TOSSUP", "None", "None", False, 0, "Time", 0.0)
-                                await self.outbound_queue.put({"type": "UPDATE_STATUS", "payload": {"text": "⏰ Time expired on rebound."}})
-                                await self._speak_and_wait(f"Time. The correct answer is {tossup_ans_text}.", moderator_only=True)
+                                dead_by_moderator = bool(getattr(self, "manual_dead_action", False))
+                                await self.log_event("DEAD_TOSSUP", "None", "None", False, 0, "Dead" if dead_by_moderator else "Time", 0.0)
+                                await self.outbound_queue.put({"type": "UPDATE_STATUS", "payload": {"text": "💀 Tossup dead — no buzz." if dead_by_moderator else "⏰ Time expired on rebound."}})
+                                await self._speak_and_wait((f"Dead tossup. The correct answer is {tossup_ans_text}." if dead_by_moderator else f"Time. The correct answer is {tossup_ans_text}."), moderator_only=True)
 
                     else:
                         dead_by_moderator = bool(getattr(self, "manual_dead_action", False))
@@ -1493,6 +1804,18 @@ class ScienceBowlModerator:
                         await self.outbound_queue.put({"type": "UPDATE_STATUS", "payload": {"text": f"🌟 BONUS for {bonus_earned_by}. Click 'Start Bonus'"}})
 
                         safe_bonus_preload = str(q_data.get('bonus_text', '')).strip()
+                        # Remember the bonus as the staged question: a refresh at this
+                        # prompt must restore the bonus, not the tossup that earned it.
+                        self.manual_question = {
+                            "phase": "BONUS",
+                            "raw_text": safe_bonus_preload,
+                            "answer": str(q_data.get('bonus_answer', '')).strip(),
+                            "category": str(q_data.get('category', 'GENERAL')),
+                            "options": q_data.get('bonus_options', []),
+                            "visual": q_data.get('bonus_visual', False),
+                            "allowed_team": None,
+                        }
+                        await self._set_manual_phase("BONUS_READY")
                         await self.outbound_queue.put({"type": "UPDATE_QUESTION", "payload": {
                             "text": safe_bonus_preload if safe_bonus_preload else "[WARNING: PYTHON MEMORY HAS NO BONUS TEXT]",
                             "raw_text": safe_bonus_preload,
@@ -1503,9 +1826,17 @@ class ScienceBowlModerator:
                             "manual": self.manual_reader,
                             "phase": "BONUS"
                         }})
-                        await self._set_ui_state("BONUS")
-                        action = await self.wait_for_moderator_action(["MANUAL_START_BONUS", "OVERRIDE_LAST_QUESTION"])
-                        action_type = action.type.name if hasattr(action.type, 'name') else str(action.type)
+                        has_bonus_text = bool(str(q_data.get("bonus_text", "")).strip())
+                        while True:
+                            # Bossup is offered only when there is bonus text to read.
+                            await self._set_ui_state("BONUS", bossup=has_bonus_text)
+                            action = await self.wait_for_moderator_action([
+                                "MANUAL_START_BONUS", "MANUAL_START_BOSSUP", "OVERRIDE_LAST_QUESTION",
+                            ])
+                            action_type = action.type.name if hasattr(action.type, 'name') else str(action.type)
+                            if action_type != "MANUAL_START_BOSSUP" or has_bonus_text:
+                                break
+                            await self.outbound_queue.put({"type": "UPDATE_STATUS", "payload": {"text": "⚠️ This question has no bonus text to play as a bossup."}})
                         if action_type == "OVERRIDE_LAST_QUESTION":
                             await self._rewind_last_question()
                             continue
@@ -1517,6 +1848,22 @@ class ScienceBowlModerator:
                             self.state.next_question()
                             self.current_q_idx += 1
                             continue
+
+                        if action_type == "MANUAL_START_BOSSUP":
+                            await self._set_ui_state("NONE")
+                            bossup_action = await self._handle_manual_bossup(q_data)
+                            if bossup_action == "FORCE_RESET_STATE":
+                                continue
+                            if bossup_action == "CHALLENGE":
+                                await self.log_event("CHALLENGE", "None", "Moderator", False, 0, "Bossup Dead", 0.0)
+                                await self.outbound_queue.put({"type": "UPDATE_STATUS", "payload": {"text": "⚠️ CHALLENGE! Clock paused. Edit scoresheet, then Start Next Tossup."}})
+                                self.state.next_question()
+                                self.current_q_idx += 1
+                                continue
+                            if bossup_action == "PLAYED":
+                                # The bossup replaces the bonus; the shared tail advances.
+                                await self._finish_question_and_advance()
+                                continue
 
                         await self._set_ui_state("NONE")
                         bonus_correct, bonus_action = await self._handle_manual_bonus(q_data, bonus_earned_by)
@@ -1549,14 +1896,22 @@ class ScienceBowlModerator:
                             "text": safe_bonus_preload if safe_bonus_preload else "[WARNING: PYTHON MEMORY HAS NO BONUS TEXT]", 
                             "category": str(q_data.get('category', 'GENERAL')),
                             "options": q_data.get('bonus_options', []),
-                            "visual": q_data.get('bonus_visual', False)
+                            "visual": q_data.get('bonus_visual', False),
+                            "phase": "BONUS"
                         }})
                     
-                        # TELL UI TO ONLY SHOW BONUS BUTTON
-                        await self._set_ui_state("BONUS")
-                    
-                        action = await self.wait_for_moderator_action(["MANUAL_START_BONUS", "OVERRIDE_LAST_QUESTION"])
-                        action_type = action.type.name if hasattr(action.type, 'name') else str(action.type)
+                        # Bossup is a shared in-person rule: the AI station offers it
+                        # at the same bonus prompt as the manual reader.
+                        has_bonus_text = bool(str(q_data.get("bonus_text", "")).strip())
+                        while True:
+                            await self._set_ui_state("BONUS", bossup=has_bonus_text)
+                            action = await self.wait_for_moderator_action([
+                                "MANUAL_START_BONUS", "MANUAL_START_BOSSUP", "OVERRIDE_LAST_QUESTION",
+                            ])
+                            action_type = action.type.name if hasattr(action.type, 'name') else str(action.type)
+                            if action_type != "MANUAL_START_BOSSUP" or has_bonus_text:
+                                break
+                            await self.outbound_queue.put({"type": "UPDATE_STATUS", "payload": {"text": "⚠️ This question has no bonus text to play as a bossup."}})
                         if action_type == "OVERRIDE_LAST_QUESTION":
                             await self._rewind_last_question()
                             continue
@@ -1567,6 +1922,22 @@ class ScienceBowlModerator:
                             self.state.next_question()
                             self.current_q_idx += 1
                             continue
+
+                        if action_type == "MANUAL_START_BOSSUP":
+                            await self._set_ui_state("NONE")
+                            bossup_action = await self._handle_ai_bossup(q_data)
+                            if bossup_action == "FORCE_RESET_STATE":
+                                continue
+                            if bossup_action == "CHALLENGE":
+                                await self.log_event("CHALLENGE", "None", "Moderator", False, 0, "Bossup Dead", 0.0)
+                                await self.outbound_queue.put({"type": "UPDATE_STATUS", "payload": {"text": "⚠️ CHALLENGE! Clock paused. Edit scoresheet, then Start Next Tossup."}})
+                                self.state.next_question()
+                                self.current_q_idx += 1
+                                continue
+                            if bossup_action == "PLAYED":
+                                # The bossup replaces the bonus; the shared tail advances.
+                                await self._finish_question_and_advance()
+                                continue
 
                         # HIDE BUTTONS WHILE READING/EVALUATING
                         await self._set_ui_state("NONE")
@@ -1591,6 +1962,11 @@ class ScienceBowlModerator:
                         if self.use_audio:
                             await self.outbound_queue.put({"type": "UPDATE_STATUS", "payload": {"text": "⏳ Conferring (20s). Buzz to answer!"}})
                             await self._set_online_buzz_window(True, team=bonus_earned_by, captain_only=True)
+                            if not self.online_mode:
+                                # The in-person AI station gets the same 20-second bonus
+                                # confer clock as the manual reader; it is the only
+                                # countdown either station ever shows.
+                                await self.outbound_queue.put({"type": "BONUS_CLOCK", "payload": {"seconds": 20.0, "team": bonus_earned_by}})
                         
                             start_bonus_time = asyncio.get_running_loop().time()
                             buzzed_in = False
@@ -1609,6 +1985,8 @@ class ScienceBowlModerator:
                                     evt_type = reply.type.name if hasattr(reply.type, 'name') else str(reply.type)
                                 
                                     if evt_type == "BUZZ":
+                                        if not self.online_mode and reply.payload.get("team") != bonus_earned_by:
+                                            continue
                                         if not self.online_mode or (reply.payload.get("team") == bonus_earned_by and reply.payload.get("captain")):
                                             buzzed_in = True
                                             if self.online_mode:
@@ -1623,6 +2001,8 @@ class ScienceBowlModerator:
                                         continue
                                 except asyncio.TimeoutError:
                                     break
+                            if not self.online_mode:
+                                await self.outbound_queue.put({"type": "BONUS_CLOCK_STOP", "payload": {}})
                             if self.online_mode and not buzzed_in:
                                 await self._set_online_buzz_window(False)
                                 
@@ -1639,23 +2019,23 @@ class ScienceBowlModerator:
                             listen_time = min(ANSWER_WINDOW_SECONDS, remaining_confer)
                             if self.online_mode and not buzzed_in:
                                 listen_time = 0.0
-                        
-                            if listen_time > 0.5: # Only open mic if there is meaningful time left
-                                current_sys_time = time.time()
-                                target_user_id = self.answering_user_id if self.online_mode else None
-                                if not self.online_mode or (buzzed_in and target_user_id):
-                                    self.answer_audio_open = True
-                                    await self.outbound_queue.put({
-                                        "type": "START_LISTENING", 
-                                        "payload": {"timeout": listen_time, "expires_at": current_sys_time + listen_time, **({"target_user_id": target_user_id} if self.online_mode else {})}
-                                    })
-                            
+
+                            if not self.online_mode and buzzed_in:
+                                # In-person AI bonuses keep the 20s confer clock only;
+                                # once the captain buzzes, the answer is recorded until
+                                # the operator submits it, with no answer countdown.
+                                self.answer_audio_open = True
+                                await self.outbound_queue.put({
+                                    "type": "START_LISTENING",
+                                    "payload": {"timeout": 0, "untimed": True, "expires_at": None},
+                                })
                                 try:
                                     while True:
-                                        reply = await asyncio.wait_for(self.inbound_queue.get(), timeout=listen_time + 4.0)
+                                        reply = await self.tossup_session.wait_for_event(0.5)
+                                        if reply is None or reply is self.tossup_session.HANDLED:
+                                            continue
                                         evt_type = reply.type.name if hasattr(reply.type, 'name') else str(reply.type)
-                                    
-                                        if evt_type == "ANSWER_AUDIO" and (not self.online_mode or reply.user_id == self.answering_user_id):
+                                        if evt_type == "ANSWER_AUDIO":
                                             self.answer_audio_open = False
                                             await self.outbound_queue.put({"type": "UPDATE_STATUS", "payload": {"text": "⏳ Transcribing Bonus..."}})
                                             b64_audio = reply.payload.get("audio_data", "")
@@ -1666,15 +2046,46 @@ class ScienceBowlModerator:
                                             else:
                                                 await self.outbound_queue.put({"type": "UPDATE_STATUS", "payload": {"text": f"🗣️ Heard: '{spoken_bonus}'"}})
                                             break
-                                        elif evt_type == "CHALLENGE":
+                                        if evt_type == "CHALLENGE":
                                             challenge_triggered = True
                                             break
-                                        elif await self.event_pump.dispatch_admin(reply):
-                                            continue
-                                except asyncio.TimeoutError:
-                                    spoken_bonus = ""
                                 finally:
                                     self.answer_audio_open = False
+                            elif listen_time > 0.5: # Only open mic if there is meaningful time left
+                                current_sys_time = time.time()
+                                target_user_id = self.answering_user_id if self.online_mode else None
+                                if not self.online_mode or (buzzed_in and target_user_id):
+                                    self.answer_audio_open = True
+                                    await self.outbound_queue.put({
+                                        "type": "START_LISTENING", 
+                                        "payload": {"timeout": listen_time, "expires_at": current_sys_time + listen_time, **({"target_user_id": target_user_id} if self.online_mode else {})}
+                                    })
+                            
+                                    try:
+                                        while True:
+                                            reply = await asyncio.wait_for(self.inbound_queue.get(), timeout=listen_time + 4.0)
+                                            evt_type = reply.type.name if hasattr(reply.type, 'name') else str(reply.type)
+                                        
+                                            if evt_type == "ANSWER_AUDIO" and (not self.online_mode or reply.user_id == self.answering_user_id):
+                                                self.answer_audio_open = False
+                                                await self.outbound_queue.put({"type": "UPDATE_STATUS", "payload": {"text": "⏳ Transcribing Bonus..."}})
+                                                b64_audio = reply.payload.get("audio_data", "")
+                                                try:
+                                                    spoken_bonus = await self._transcribe_with_judge(b64_audio)
+                                                except JudgeUnavailable as exc:
+                                                    bonus_judge_failure = str(exc)
+                                                else:
+                                                    await self.outbound_queue.put({"type": "UPDATE_STATUS", "payload": {"text": f"🗣️ Heard: '{spoken_bonus}'"}})
+                                                break
+                                            elif evt_type == "CHALLENGE":
+                                                challenge_triggered = True
+                                                break
+                                            elif await self.event_pump.dispatch_admin(reply):
+                                                continue
+                                    except asyncio.TimeoutError:
+                                        spoken_bonus = ""
+                                    finally:
+                                        self.answer_audio_open = False
                                 
                             if challenge_triggered:
                                 await self.log_event("CHALLENGE", "None", "Moderator", False, 0, "Bonus Dead", 0.0)
@@ -1684,8 +2095,9 @@ class ScienceBowlModerator:
                                 continue
                             
                         else:
-                            await asyncio.sleep(1)
-                            spoken_bonus = "Chloroplast"
+                            if self.online_mode:
+                                await asyncio.sleep(1)
+                                spoken_bonus = "Chloroplast"
 
                         self.state.transition_to(GameState.EVALUATING_BONUS) 
                         bonus_ans_text = str(q_data.get('bonus_answer', ''))
@@ -1723,12 +2135,7 @@ class ScienceBowlModerator:
                         
                         await self.outbound_queue.put({"type": "UPDATE_SCORE", "payload": {"score_a": self.state.team_a_score, "score_b": self.state.team_b_score}})
                     
-                    self.state.next_question() 
-                    self.current_q_idx += 1
-                    await self.outbound_queue.put({"type": "SYNC_LOG", "payload": {"log": self.match_log}})
-                    self.answering_user_id = None
-                    self.answer_audio_open = False
-                    await asyncio.sleep(2)
+                    await self._finish_question_and_advance()
 
 
                 except MatchEnded:

@@ -16,8 +16,8 @@
     const PHASE_LABELS = {
         IDLE: 'IDLE',
         READING: 'READING',
-        BUZZ_WINDOW: 'REBOUND 5s',
         ANSWERING: 'ANSWERING',
+        BONUS_READY: 'BONUS READY',
         BONUS_READ: 'BONUS READ',
         BONUS_CONFER: 'BONUS CONFER 20s'
     };
@@ -29,8 +29,6 @@
         teams: { 'Team A': 'Team A', 'Team B': 'Team B' },
         players: {}
     };
-    let readStartedAt = null;
-    let readClockInterval = null;
     let buzzActive = false;
     let selectedBuzzpoint = '';
     let selectedToken = null;
@@ -39,6 +37,9 @@
     let verdictSent = false;
     let tossupEnded = false;
     let buzzClickTimeout = null;
+    const SEAT_KEYS = { '1': 'A-1', '2': 'A-C', '3': 'A-3', '4': 'A-4', '5': 'A-5', '6': 'B-1', '7': 'B-C', '8': 'B-3', '9': 'B-4', '0': 'B-5' };
+    let largeText = false;
+    try { largeText = window.localStorage ? window.localStorage.getItem('slopbowl.manual.largeText') === '1' : false; } catch (error) { largeText = false; }
 
     function $(id) {
         return document.getElementById(id);
@@ -58,7 +59,7 @@
     }
 
     function canClickBuzzers() {
-        return manualMode && !buzzActive && !tossupEnded && (phase === 'READING' || phase === 'BUZZ_WINDOW');
+        return manualMode && !buzzActive && !tossupEnded && phase === 'READING';
     }
 
     function isBonusPhase() {
@@ -70,34 +71,6 @@
         const incorrect = $('btn-manual-incorrect');
         if (correct) correct.textContent = bonus ? 'Correct +10' : 'Correct +4';
         if (incorrect) incorrect.textContent = bonus ? 'Incorrect 0' : 'Incorrect';
-    }
-
-    // --- READ CLOCK ---------------------------------------------------------
-    function formatSeconds(seconds) {
-        const value = Math.max(0, Number(seconds) || 0);
-        return value.toFixed(1) + 's';
-    }
-
-    function stopReadClock() {
-        if (readClockInterval) clearInterval(readClockInterval);
-        readClockInterval = null;
-    }
-
-    function startReadClock(startedAt) {
-        stopReadClock();
-        readStartedAt = Number(startedAt) || Date.now();
-        const paint = () => {
-            const elapsed = (Date.now() - readStartedAt) / 1000;
-            setText('manual-read-clock', formatSeconds(elapsed));
-        };
-        paint();
-        readClockInterval = setInterval(paint, 100);
-    }
-
-    function resetReadClock() {
-        stopReadClock();
-        readStartedAt = null;
-        setText('manual-read-clock', '0.0s');
     }
 
     // --- ROSTER / BUZZERS ---------------------------------------------------
@@ -146,7 +119,10 @@
             const playerName = document.createElement('span');
             playerName.className = 'player-name';
             playerName.textContent = roster.players[seat] || ('Player ' + seat.split('-')[1]);
-            button.append(seatChip, playerName);
+            const keyChip = document.createElement('span');
+            keyChip.className = 'manual-key';
+            keyChip.textContent = Object.keys(SEAT_KEYS).find((key) => SEAT_KEYS[key] === seat) || '';
+            button.append(seatChip, playerName, keyChip);
             button.title = team + ' / ' + seat;
             button.addEventListener('click', () => buzz(team, seat));
             holder.appendChild(button);
@@ -168,8 +144,6 @@
                 hint.textContent = 'Buzz received. Mark the word where the player buzzed, then judge the answer.';
             } else if (phase === 'READING') {
                 hint.textContent = 'Buzz buttons are live during the read. A wrong interrupt is a NEG (−4).';
-            } else if (phase === 'BUZZ_WINDOW') {
-                hint.textContent = 'Rebound window open. Only the wrong-answer team can buzz.';
             } else if (phase === 'ANSWERING') {
                 hint.textContent = 'Answer in progress. Mark the buzzpoint, then judge.';
             } else if (phase === 'BONUS_READ' || phase === 'BONUS_CONFER') {
@@ -197,7 +171,7 @@
         if (buzzClickTimeout) clearTimeout(buzzClickTimeout);
         buzzClickTimeout = setTimeout(() => {
             if (!buzzActive) return;
-            if (phase === 'READING' || phase === 'BUZZ_WINDOW') {
+            if (phase === 'READING') {
                 const marker = $('buzz-player-name');
                 const text = marker ? marker.textContent : '';
                 if (!text || text.indexOf('FLOOR:') === 0) {
@@ -220,7 +194,6 @@
             phase: data.phase === 'BONUS' ? 'BONUS' : 'TOSSUP',
             allowed_team: null
         };
-        resetReadClock();
         buzzActive = false;
         tossupEnded = false;
         selectedBuzzpoint = '';
@@ -258,7 +231,6 @@
             allowed_team: data.allowed_team || null
         };
 
-        resetReadClock();
         buzzActive = false;
         tossupEnded = false;
         selectedBuzzpoint = '';
@@ -471,25 +443,14 @@
             questionFinished = false;
             setBuzzSource(false);
             setText('buzz-player-name', 'FLOOR: CLEAR');
-            startReadClock(data.started_at);
             setBonusReadButton(false);
             setClockVisible(false);
             if (typeof stopActionTimer === 'function') stopActionTimer();
-        } else if (nextPhase === 'BUZZ_WINDOW') {
-            // Rebound only: the wrong-answer team gets five seconds after an interrupt.
-            buzzActive = false;
-            tossupEnded = false;
-            questionFinished = true;
-            setText('buzz-player-name', 'FLOOR: REBOUND BUZZ');
-            stopReadClock();
-            setBonusReadButton(false);
-            setClockVisible(true);
-            setBuzzWindowTimer(data.seconds || 5, data.started_at);
         } else if (nextPhase === 'ANSWERING') {
-            stopReadClock();
             setBonusReadButton(false);
-            setClockVisible(true);
-            startAnswerTimer(data.seconds || 4, data.started_at);
+            // In-person tossups are untimed: no answer countdown and no rebound.
+            setClockVisible(false);
+            if (typeof stopActionTimer === 'function') stopActionTimer();
             questionFinished = Boolean(data.after_read || data.buzzpoint === 'Full Read');
             if (questionFinished) {
                 applyBuzzpoint('Full Read', true);
@@ -500,7 +461,6 @@
             questionFinished = false;
             setBuzzSource(false);
             setText('buzz-player-name', 'FLOOR: CLEAR');
-            startReadClock(data.started_at);
             setBonusReadButton(true);
             setVerdictLabels(true);
             setText('manual-verdict-preview', 'BONUS +10 / 0');
@@ -516,7 +476,6 @@
             questionFinished = false;
             setBuzzSource(false);
             setText('buzz-player-name', 'FLOOR: CLEAR');
-            stopReadClock();
             setBonusReadButton(false);
             setVerdictLabels(true);
             setText('manual-verdict-preview', 'BONUS +10 / 0');
@@ -532,7 +491,6 @@
             questionFinished = false;
             setBuzzSource(false);
             setText('buzz-player-name', 'FLOOR: CLEAR');
-            stopReadClock();
             setBonusReadButton(false);
             setClockVisible(false);
             if (typeof stopActionTimer === 'function') stopActionTimer();
@@ -552,24 +510,6 @@
         return Math.max(0, (Date.now() - started) / 1000);
     }
 
-    function setBuzzWindowTimer(seconds, startedAt) {
-        const total = Number(seconds) || 5;
-        const elapsed = elapsedSeconds(startedAt);
-        const remaining = elapsed == null ? total : Math.max(0, total - elapsed);
-        const label = $('action-timer-label');
-        if (label) label.textContent = 'REBOUND (5s)';
-        if (typeof startActionTimer === 'function') startActionTimer(remaining || 0.1, null);
-    }
-
-    function startAnswerTimer(seconds, startedAt) {
-        const total = Number(seconds) || 4;
-        const elapsed = elapsedSeconds(startedAt);
-        const remaining = elapsed == null ? total : Math.max(0, total - elapsed);
-        const label = $('action-timer-label');
-        if (label) label.textContent = 'ANSWER (4s)';
-        if (typeof startActionTimer === 'function') startActionTimer(remaining || 0.1, 2.0);
-    }
-
     function startConferTimer(seconds, startedAt) {
         const total = Number(seconds) || 20;
         const elapsed = elapsedSeconds(startedAt);
@@ -580,6 +520,28 @@
     }
 
     // --- CONNECTION ---------------------------------------------------------
+    function applyLargeText() {
+        const hud = document.querySelector('.match-hud');
+        if (hud) hud.classList.toggle('manual-large-text', largeText);
+        const button = $('btn-manual-large-text');
+        if (button) button.setAttribute('aria-pressed', String(largeText));
+    }
+
+    function toggleLargeText() {
+        largeText = !largeText;
+        try { if (window.localStorage) window.localStorage.setItem('slopbowl.manual.largeText', largeText ? '1' : '0'); } catch (error) { /* private mode */ }
+        applyLargeText();
+    }
+
+    async function toggleFullscreen() {
+        try {
+            if (document.fullscreenElement) await document.exitFullscreen();
+            else await document.documentElement.requestFullscreen();
+        } catch (error) {
+            if (typeof showToast === 'function') showToast('Fullscreen is not available in this browser.');
+        }
+    }
+
     function setManual(enabled) {
         manualMode = Boolean(enabled);
         const panel = $('manual-reader-panel');
@@ -598,18 +560,17 @@
             const side = $(id);
             if (side) side.classList.toggle('hidden', !manualMode);
         });
-        const liveClock = phase === 'ANSWERING' || phase === 'BONUS_CONFER' || phase === 'BUZZ_WINDOW';
+        // The bonus confer clock is the only countdown in an in-person match.
+        const liveClock = phase === 'BONUS_CONFER';
         setClockVisible(Boolean(manualMode && liveClock));
         const readActions = $('manual-read-actions');
         if (readActions) readActions.classList.toggle('hidden', !manualMode);
-        if (!manualMode) {
-            stopReadClock();
-        }
         updateBuzzButtons();
         updateTokenState();
         if (window.CameraBuzz && typeof window.CameraBuzz.applyState === 'function') {
             window.CameraBuzz.applyState({});
         }
+        applyLargeText();
     }
 
     function onConnected(payload) {
@@ -625,7 +586,6 @@
         if (data.after_read) questionFinished = true;
         if (buzzClickTimeout) clearTimeout(buzzClickTimeout);
         buzzClickTimeout = null;
-        stopReadClock();
         const player = String(data.player || data.raw_player || 'Player');
         const team = String(data.team || data.raw_team || 'Team');
         setText('buzz-player-name', player.toUpperCase() + ' BUZZED — ' + team);
@@ -675,7 +635,6 @@
         setBuzzSource(false);
         if (buzzClickTimeout) clearTimeout(buzzClickTimeout);
         buzzClickTimeout = null;
-        resetReadClock();
         setText('manual-phase-label', 'IDLE');
         setText('hud-question-kind', 'TOSS-UP');
         setText('reader-question-text', 'Load a packet to see the question here.');
@@ -693,8 +652,21 @@
         updateQuestionActions();
     }
 
+    document.addEventListener('keydown', (event) => {
+        if (!manualMode || !canClickBuzzers()) return;
+        if (event.ctrlKey || event.metaKey || event.altKey) return;
+        const active = document.activeElement;
+        if (active && (active.tagName === 'INPUT' || active.tagName === 'TEXTAREA' || active.isContentEditable)) return;
+        const seat = SEAT_KEYS[event.key];
+        if (!seat) return;
+        event.preventDefault();
+        buzz(seat.startsWith('A-') ? 'Team A' : 'Team B', seat);
+    });
+
     window.ManualReader = {
         setManual: setManual,
+        toggleLargeText: toggleLargeText,
+        toggleFullscreen: toggleFullscreen,
         isManual: () => manualMode,
         onConnected: onConnected,
         setRoster: normalizeRoster,

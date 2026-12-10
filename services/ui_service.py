@@ -10,10 +10,19 @@ from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconn
 from fastapi.responses import HTMLResponse
 from fastapi.staticfiles import StaticFiles
 
-from core.config import APP_ENV, MAX_WEBSOCKET_MESSAGE_BYTES, PROJECT_ROOT
+from core.config import (
+    APP_ENV,
+    AUTH_VERIFY_TIMEOUT_SECONDS,
+    LOCAL_MODE_ALLOW_LAN,
+    LOCAL_MODE_ENABLED,
+    MAX_WEBSOCKET_MESSAGE_BYTES,
+    PROJECT_ROOT,
+)
 from core.events import Event, ONLINE_PLAYER_EVENTS, ONLINE_PUBLIC_OUTPUTS, OWNER_ONLY_EVENTS, OWNER_ONLY_OUTPUTS
+from core.packet_preflight import preflight_question_bank
 from core.validation import validate_client_event, validate_question_bank, validate_room_id
-from services.auth_service import create_in_person_room, create_online_room, get_room_info, get_room_participant, join_online_room, verify_id_token
+from services import local_rooms
+from services.auth_service import AuthenticatedUser, create_in_person_room, create_online_room, get_room_info, get_room_participant, join_online_room, verify_id_token
 from services.challenge_routes import create_challenge_router
 from services.room_manager import RoomConnection, RoomManager, arbitrate_online_buzz, manager, online_answer_audio_allowed
 
@@ -88,6 +97,25 @@ def _render_index(filename: str) -> HTMLResponse:
     return HTMLResponse(html)
 
 
+@app.get("/healthz")
+async def healthz():
+    return {"status": "ok", "env": APP_ENV}
+
+
+@app.websocket("/ws/preflight")
+async def websocket_preflight(websocket: WebSocket):
+    """Prove the match's WebSocket upgrade path works, without a room.
+
+    Read-only liveness for the match-day device check: no room id, no identity and
+    no state. Declared before ``/ws/{room_id}`` so it is not read as a room code.
+    """
+    await websocket.accept()
+    try:
+        await websocket.send_json({"type": "PREFLIGHT_OK"})
+    finally:
+        await websocket.close(code=1000)
+
+
 @app.get("/")
 async def get_index():
     return _render_index("index.html")
@@ -112,6 +140,58 @@ async def get_sample_bank():
     except (OSError, ValueError, json.JSONDecodeError) as exc:
         logger.warning("Sample packet unavailable: %s", exc)
         raise HTTPException(status_code=404, detail="Sample packet unavailable") from exc
+
+
+def _local_request_allowed(request: Request) -> bool:
+    """Keep local-room creation local even when the server itself is deployed."""
+    if not LOCAL_MODE_ENABLED:
+        return False
+    if APP_ENV != "production":
+        return True
+    if LOCAL_MODE_ALLOW_LAN:
+        return True
+    hostname = (request.url.hostname or "").lower()
+    client_host = (request.client.host if request.client else "") or ""
+    return hostname in {"127.0.0.1", "localhost", "::1"} and client_host in {"127.0.0.1", "::1"}
+
+
+@app.post("/api/rooms/local")
+async def create_local_room_api(request: Request):
+    """Create an offline in-person room that does not touch Firebase or Firestore."""
+    if not _local_request_allowed(request):
+        raise HTTPException(status_code=404, detail="Local mode is not available on this server")
+    try:
+        data = await request.json()
+    except (ValueError, json.JSONDecodeError):
+        data = {}
+    if not isinstance(data, dict):
+        raise HTTPException(status_code=400, detail="Invalid local room setup")
+    mode = data.get("mode", "in_person")
+    try:
+        room, token = local_rooms.create_local_room(mode=mode)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    return {**room, "local_token": token}
+
+
+@app.post("/api/packets/preflight")
+async def packet_preflight_api(request: Request):
+    """Inspect a packet without storing it or loading it into a room."""
+    content_length = request.headers.get("content-length")
+    if content_length:
+        try:
+            if int(content_length) > 2 * 1024 * 1024:
+                raise HTTPException(status_code=413, detail="Packet is too large")
+        except ValueError:
+            raise HTTPException(status_code=400, detail="Invalid packet request")
+    try:
+        data = await request.json()
+    except (ValueError, json.JSONDecodeError) as exc:
+        raise HTTPException(status_code=400, detail="Packet must be valid JSON") from exc
+    bank = data.get("bank") if isinstance(data, dict) else None
+    return preflight_question_bank(bank)
 
 
 def _bearer_token(request: Request) -> str:
@@ -284,33 +364,55 @@ async def room_websocket_endpoint(websocket: WebSocket, room_id: str):
         if handshake.get("type") != "AUTH_INIT" or not isinstance(auth_payload, dict):
             await websocket.close(code=4401, reason="Authentication required")
             return
-        user = verify_id_token(auth_payload.get("id_token", ""))
-        room_info = await asyncio.to_thread(get_room_info, room_id)
-        mode = room_info["mode"]
-        owner_uid = room_info["owner_uid"]
+        local_room = local_rooms.get_local_room(room_id)
         api_key = auth_payload.get("api_key", "")
-        if api_key:
-            validate_client_event("AUTH_INIT", {"api_key": api_key})
-
-        if user.uid == owner_uid:
+        if local_room is not None:
+            if local_rooms.verify_local_token(room_id, auth_payload.get("local_token", "")) is None:
+                await websocket.close(code=4401, reason="Local match token is invalid")
+                return
+            user = AuthenticatedUser(uid=local_room.owner_uid, claims={"local": True})
+            mode = local_room.mode
+            owner_uid = local_room.owner_uid
             role = "owner"
-            profile = await asyncio.to_thread(get_room_participant, room_id, user.uid) if mode == "online" else {"name": "Moderator", "team": "Team A", "captain": False}
-            if mode == "online" and not profile:
-                await websocket.close(code=4403, reason="Join the online room as a player before connecting")
-                return
+            profile = {"name": "Moderator", "team": "Team A", "captain": False}
         else:
-            if mode != "online":
-                await websocket.close(code=4403, reason="Only the room owner may connect to an in-person moderator station")
+            try:
+                user = await asyncio.wait_for(
+                    asyncio.to_thread(verify_id_token, auth_payload.get("id_token", "")),
+                    timeout=AUTH_VERIFY_TIMEOUT_SECONDS,
+                )
+            except asyncio.TimeoutError:
+                logger.warning("Firebase token verification timed out for %s", room_id)
+                await websocket.close(code=4503, reason="Authorization service timed out")
                 return
-            profile = await asyncio.to_thread(get_room_participant, room_id, user.uid)
-            if not profile:
-                await websocket.close(code=4403, reason="Join the online room before connecting")
-                return
-            role = "player"
+            room_info = await asyncio.to_thread(get_room_info, room_id)
+            mode = room_info["mode"]
+            owner_uid = room_info["owner_uid"]
+            if api_key:
+                validate_client_event("AUTH_INIT", {"api_key": api_key})
+
+            if user.uid == owner_uid:
+                role = "owner"
+                profile = await asyncio.to_thread(get_room_participant, room_id, user.uid) if mode == "online" else {"name": "Moderator", "team": "Team A", "captain": False}
+                if mode == "online" and not profile:
+                    await websocket.close(code=4403, reason="Join the online room as a player before connecting")
+                    return
+            else:
+                if mode != "online":
+                    await websocket.close(code=4403, reason="Only the room owner may connect to an in-person moderator station")
+                    return
+                profile = await asyncio.to_thread(get_room_participant, room_id, user.uid)
+                if not profile:
+                    await websocket.close(code=4403, reason="Join the online room before connecting")
+                    return
+                role = "player"
         team = profile.get("team") if mode == "online" else None
         player_name = profile.get("name") if mode == "online" else None
         captain = bool(profile.get("captain", False)) if mode == "online" else False
-        moderator, connection = await manager.connect(websocket, room_id, user.uid, role, mode=mode, team=team, player_name=player_name, captain=captain)
+        moderator, connection = await manager.connect(
+            websocket, room_id, user.uid, role, mode=mode, team=team,
+            player_name=player_name, captain=captain, local=local_room is not None,
+        )
         if api_key and role == "owner":
             try:
                 moderator.inbound_queue.put_nowait(Event(type="AUTH_INIT", payload={"api_key": api_key}, user_id=user.uid, role=role))
@@ -340,6 +442,11 @@ async def room_websocket_endpoint(websocket: WebSocket, room_id: str):
                 break
             if event_type == "MATCH_BEGIN" and role != "owner":
                 await websocket.send_json({"type": "ERROR", "payload": {"message": "Only the moderator can begin the match"}})
+                continue
+            if event_type == "MANUAL_REREAD_TOSSUP" and mode != "online":
+                # In-person tossups are untimed and single-pass: the re-read control is
+                # not reachable from either station, and a forged event is refused here.
+                await websocket.send_json({"type": "ERROR", "payload": {"message": "Re-read is only available in online rooms"}})
                 continue
             if mode == "online" and event_type == "PING":
                 continue

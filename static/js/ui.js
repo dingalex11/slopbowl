@@ -8,6 +8,7 @@ let currentRoomId = null;
 // is authenticated. A packet upload no longer requires an already-open room.
 window.pendingBank = null;
 window.pendingBankName = '';
+window.pendingBankPreflight = null;
 window._manualSetupPending = false;
 let manualStartBusy = false;
 
@@ -15,8 +16,12 @@ let manualStartBusy = false;
 function updateRosterNames(rosterData) {
     if (!rosterData) return;
 
-    const nameA = rosterData.teams["Team A"];
-    const nameB = rosterData.teams["Team B"];
+    // A recovery snapshot can arrive before the roster is populated; never let a
+    // missing team name abort the rest of the snapshot (question, phase, summary).
+    const teams = rosterData.teams && typeof rosterData.teams === 'object' ? rosterData.teams : {};
+    const players = rosterData.players && typeof rosterData.players === 'object' ? rosterData.players : {};
+    const nameA = String(teams["Team A"] || "Team A");
+    const nameB = String(teams["Team B"] || "Team B");
 
     ['header-team-a-name', 'hud-team-a-name', 'side-team-a-name'].forEach((id) => {
         const element = document.getElementById(id);
@@ -32,7 +37,7 @@ function updateRosterNames(rosterData) {
     if (scoreLabelA) scoreLabelA.innerText = nameA.toUpperCase() + ':';
     if (scoreLabelB) scoreLabelB.innerText = nameB.toUpperCase() + ':';
 
-    for (const [key, val] of Object.entries(rosterData.players)) {
+    for (const [key, val] of Object.entries(players)) {
         const pill = document.getElementById(`match-roster-${key}`);
         if (pill) {
             const prefix = key.endsWith('C') ? 'C' : `P${key.split('-')[1]}`;
@@ -85,23 +90,29 @@ function setStage(stage) {
 function applyRoomUiState(payload) {
     const btnTossup = document.getElementById('btn-start-tossup');
     const btnBonus = document.getElementById('btn-start-bonus');
+    const btnBossup = document.getElementById('btn-start-bossup');
     const btnReread = document.getElementById('btn-reread-tossup');
     const btnOverride = document.getElementById('btn-override-last-question');
 
     btnTossup?.classList.add('hidden');
     btnBonus?.classList.add('hidden');
+    btnBossup?.classList.add('hidden');
     btnReread?.classList.add('hidden');
     btnOverride?.classList.add('hidden');
 
     if (payload.show === 'TOSSUP') btnTossup?.classList.remove('hidden');
     if (payload.show === 'BONUS') btnBonus?.classList.remove('hidden');
-    if (payload.show === 'REREAD') btnReread?.classList.remove('hidden');
+    if (payload.show === 'BONUS' && payload.bossup) btnBossup?.classList.remove('hidden');
+    // A re-read is an online-only control. Neither in-person station may reach it.
+    if (payload.show === 'REREAD' && currentRoomMode === 'online') btnReread?.classList.remove('hidden');
     if (payload.can_override && currentUserRole === 'owner') btnOverride?.classList.remove('hidden');
     if (payload.show === 'BONUS') {
         const floor = document.getElementById('buzz-player-name');
         if (floor) floor.textContent = 'FLOOR: CLEAR';
         const hint = document.getElementById('manual-buzz-hint');
-        if (hint) hint.textContent = 'Bonus ready. Click Start Bonus, then read it aloud.';
+        if (hint) hint.textContent = payload.bossup
+            ? 'Bonus ready. Click Start Bonus, or Bossup to play it as a toss-up.'
+            : 'Bonus ready. Click Start Bonus, then read it aloud.';
     }
 }
 
@@ -134,6 +145,29 @@ if (settingsPacketDrop) {
     });
 }
 
+async function preflightBank(bankJson, holderId = 'packet-preflight-panel') {
+    const holder = document.getElementById(holderId);
+    if (holder) holder.classList.remove('hidden');
+    try {
+        if (!window.PacketPreflight) throw new Error('Packet preflight is unavailable.');
+        const report = await window.PacketPreflight.inspect(bankJson);
+        window.pendingBankPreflight = report;
+        if (holder) window.PacketPreflight.render(report, holder);
+        return report;
+    } catch (error) {
+        window.pendingBankPreflight = null;
+        if (holder) {
+            holder.classList.remove('hidden');
+            holder.replaceChildren();
+            const line = document.createElement('p');
+            line.className = 'text-xs font-mono text-neonPink';
+            line.textContent = `Preflight failed: ${error.message || error}`;
+            holder.appendChild(line);
+        }
+        throw error;
+    }
+}
+
 async function handleSettingsPacket(file) {
     const status = document.getElementById('settings-packet-status');
     try {
@@ -153,6 +187,8 @@ async function handleSettingsPacket(file) {
         if (typeof isRoomConnected !== 'function' || !isRoomConnected()) {
             throw new Error('Not connected to the match room — the packet was not sent. Reopen the room and try again.');
         }
+        const report = await preflightBank(bankJson, 'packet-preflight-panel');
+        if (!report.ok) throw new Error('Fix the packet errors before loading it.');
         sendEvent('LOAD_BANK', { bank: bankJson });
         // A packet loaded for a match is also useful for solo practice, with no re-upload.
         if (typeof soloRegisterPacketFromApp === 'function') soloRegisterPacketFromApp(file.name.replace(/\.(json|txt)$/i, ''), bankJson);
@@ -186,6 +222,12 @@ if (bankFileInput) {
             const bankJson = JSON.parse(text);
             if (!Array.isArray(bankJson) || bankJson.length === 0 || bankJson.length > 500 || !bankJson[0].tossup_text) {
                 throw new Error("Invalid format. Choose 1-500 questions with tossup text.");
+            }
+            const report = await preflightBank(bankJson, 'packet-preflight-panel');
+            if (!report.ok) {
+                window.pendingBank = null;
+                window.pendingBankName = '';
+                throw new Error('Fix the packet errors before starting the match.');
             }
             window.pendingBank = bankJson;
             window.pendingBankName = file.name;
@@ -546,6 +588,11 @@ function applyInPersonSetupMode(mode) {
     }
     if (manualCard) manualCard.classList.toggle('hidden', ai);
     if (aiCard) aiCard.classList.toggle('hidden', !ai);
+    const offline = document.getElementById('manual-offline-mode');
+    if (offline) {
+        offline.disabled = ai;
+        if (ai) offline.checked = false;
+    }
     if (startButton) startButton.textContent = ai ? 'Start AI match' : 'Start match';
 }
 window.applyInPersonSetupMode = applyInPersonSetupMode;
@@ -571,6 +618,58 @@ async function startInPersonMatch() {
         if (status) {
             status.innerText = 'No packet staged. Browse a JSON file first.';
             status.className = 'text-xs text-neonPink font-mono font-bold';
+        }
+        return;
+    }
+
+    if (!window.pendingBankPreflight) {
+        try {
+            const report = await preflightBank(window.pendingBank, 'packet-preflight-panel');
+            if (!report.ok) throw new Error('Fix the packet errors before starting the match.');
+        } catch (error) {
+            showToast(error.message || 'Packet preflight failed.');
+            return;
+        }
+    } else if (!window.pendingBankPreflight.ok) {
+        showToast('Fix the packet errors before starting the match.');
+        return;
+    }
+
+    const offline = !aiMode && Boolean(window.LocalMode && window.LocalMode.isEnabled());
+    if (offline) {
+        if (manualStartBusy) return;
+        manualStartBusy = true;
+        const startButton = document.querySelector('button[onclick*="startInPersonMatch"]');
+        if (startButton) { startButton.disabled = true; startButton.innerText = 'Starting...'; }
+        try {
+            window._manualRoster = rosterData;
+            updateRosterNames(rosterData);
+            const reuseLocal = isRoomConnected() && window.activeRoomId && window.ManualReader?.isManual() && window.LocalMode.isLocalRoom(window.activeRoomId);
+            if (reuseLocal) {
+                window._manualSetupPending = true;
+                openManualHudAfterSetup();
+                return;
+            }
+            closePreviousSocketForSwitch();
+            const room = await window.LocalMode.createRoom('in_person');
+            window.activeRoomId = room.room_id;
+            currentRoomId = room.room_id;
+            window._manualSetupPending = true;
+            setupComplete = true;
+            updateRoomCodeDisplay();
+            connectWebSocket(room.room_id, null, room.local_token);
+            showToast('Opening the offline moderator HUD...');
+            setTimeout(() => {
+                if (!window._manualSetupPending) return;
+                window._manualSetupPending = false;
+                showToast('The offline room did not connect. Try again.');
+            }, 12000);
+        } catch (error) {
+            window._manualSetupPending = false;
+            showToast(`Unable to start the offline match: ${error.message || error}`);
+        } finally {
+            manualStartBusy = false;
+            if (startButton) { startButton.disabled = false; startButton.innerText = aiMode ? 'Start AI match' : 'Start match'; }
         }
         return;
     }
@@ -606,7 +705,8 @@ async function startInPersonMatch() {
         const reuseManualRoom = !aiMode
             && isRoomConnected()
             && window.activeRoomId
-            && window.ManualReader?.isManual();
+            && window.ManualReader?.isManual()
+            && !(window.LocalMode && window.LocalMode.isLocalRoom(window.activeRoomId));
         if (reuseManualRoom) {
             window._manualSetupPending = true;
             openManualHudAfterSetup();
@@ -623,7 +723,7 @@ async function startInPersonMatch() {
         window._manualSetupPending = true;
         setupComplete = true;
         updateRoomCodeDisplay();
-        connectWebSocket(roomId, window.getUserApiKey ? await window.getUserApiKey() : null);
+        connectWebSocket(roomId, window.getUserApiKey ? await window.getUserApiKey() : null, null);
         showToast('Opening the moderator HUD...');
 
         setTimeout(() => {

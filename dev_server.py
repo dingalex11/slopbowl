@@ -28,8 +28,10 @@ from fastapi.responses import HTMLResponse  # noqa: E402  (after the env guard)
 
 import main as moderator_module  # noqa: E402
 import services.auth_service as auth_service  # noqa: E402
+import services.challenge_service as challenge_service  # noqa: E402
 import services.room_manager as room_manager  # noqa: E402
 import services.ui_service as ui_service  # noqa: E402
+from services import dev_challenges  # noqa: E402
 from core.config import APP_ENV, PROJECT_ROOT  # noqa: E402
 from core.events import Event  # noqa: E402
 from core.validation import validate_question_bank, validate_room_id  # noqa: E402
@@ -162,8 +164,26 @@ ui_service.create_in_person_room = create_in_person_room
 ui_service.create_online_room = create_online_room
 ui_service.join_online_room = join_online_room
 room_manager.delete_room = delete_room
+# The challenge routes hold a reference to the module, not to each function, so
+# replacing these attributes keeps the real router while swapping only its storage.
+for _name in (
+    "create_challenge", "get_challenge_meta", "list_challenges", "join_challenge",
+    "next_question", "submit_answer", "report_question", "judge_answer",
+    "get_board", "seed_dev_runs",
+):
+    setattr(challenge_service, _name, getattr(dev_challenges, _name))
 
 _real_moderator = moderator_module.ScienceBowlModerator
+
+
+class _DevJudge:
+    """Deterministic stand-in for the paid STT/judge service in browser tests."""
+
+    async def transcribe_audio(self, _b64_audio):
+        return "dev answer"
+
+    async def evaluate_answer(self, _spoken, _correct, _category, is_multiple_choice=False):
+        return True
 
 
 def _moderator_with_dev_packet(*args, **kwargs):
@@ -171,7 +191,12 @@ def _moderator_with_dev_packet(*args, **kwargs):
     # rather than merely defaulted.
     if not kwargs.get("initial_bank"):
         kwargs["initial_bank"] = list(DEV_BANK)
-    return _real_moderator(*args, **kwargs)
+    moderator = _real_moderator(*args, **kwargs)
+    if not kwargs.get("manual_reader"):
+        # The dev shim has no API key. An AI station still needs a judge to exercise
+        # its untimed answer handshake, so the harness supplies a deterministic one.
+        moderator.judge = _DevJudge()
+    return moderator
 
 
 # room_manager imports the class inside RoomManager.connect, so patch it on the
@@ -255,7 +280,14 @@ async def dev_state():
             "questions": len(moderator.question_bank),
             "question_index": moderator.current_q_idx,
         }
-    return {"rooms": rooms, "bank": [q["tossup_text"][:70] for q in DEV_BANK]}
+    return {
+        "rooms": rooms,
+        "bank": [q["tossup_text"][:70] for q in DEV_BANK],
+        "challenges": {
+            code: {"title": item["title"], "runs": len(dev_challenges.RUNS.get(code, {}))}
+            for code, item in dev_challenges.CHALLENGES.items()
+        },
+    }
 
 
 @ui_service.app.post("/dev/rooms/in-person")

@@ -11,7 +11,8 @@ What these tests protect:
 * a word inside the question is a NEG (−4); Full read / after end is 0
 * Dead ends a no-buzz toss-up; End marks a live buzz as Full read
 * the named seat, not just the legacy Manual-A/B buttons, identifies the team
-* the rebound-only 5-second window and the 20-second bonus confer clock are emitted
+* in-person tossups are untimed; the 20-second bonus confer clock is the only timer
+* a bossup replays the bonus as a tossup for both teams and replaces the bonus
 * the active page and script order carry the manual HUD and the optional camera panel
 """
 
@@ -48,6 +49,7 @@ BONUS = {
     "bonus_options": ["The Seine", "The Loire"],
     "category": "GEOGRAPHY",
 }
+TOSSUP_WITH_BONUS = {**TOSSUP, **BONUS}
 
 
 async def next_message(moderator, wanted_type, timeout=2.0):
@@ -121,7 +123,7 @@ class ManualReaderServerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(buzz["payload"]["player"], "A-C")
         answering = await next_message(moderator, "MANUAL_PHASE")
         self.assertEqual(answering["payload"]["phase"], "ANSWERING")
-        self.assertEqual(answering["payload"]["seconds"], 4.0)
+        self.assertIsNone(answering["payload"]["seconds"])
 
         moderator.inbound_queue.put_nowait(
             Event(type="LOG_BUZZPOINT", payload={"buzzpoint": "capital", "after_read": False}, role="owner")
@@ -202,7 +204,7 @@ class ManualReaderServerTests(unittest.IsolatedAsyncioTestCase):
         idle = await next_message(moderator, "MANUAL_PHASE")
         self.assertEqual(idle["payload"]["phase"], "IDLE")
 
-    async def test_camera_detection_arms_only_in_live_tossup_windows(self):
+    async def test_camera_detection_arms_only_while_the_tossup_is_read(self):
         moderator = ScienceBowlModerator(use_audio=False, manual_reader=True)
         await moderator._set_camera_buzz(True)
         await next_message(moderator, "CAMERA_BUZZ_STATE")
@@ -215,8 +217,8 @@ class ManualReaderServerTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(vision.armed)
         await moderator._set_manual_phase("BONUS_READ")
         self.assertFalse(vision.armed)
-        await moderator._set_manual_phase("BUZZ_WINDOW", 5.0)
-        self.assertTrue(vision.armed)
+        await moderator._set_manual_phase("BONUS_CONFER", 20.0)
+        self.assertFalse(vision.armed)
         await moderator._set_manual_phase("IDLE")
         self.assertFalse(vision.armed)
 
@@ -272,18 +274,33 @@ class ManualReaderServerTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(interrupted)
         self.assertEqual(buzz_text, "Full Read")
 
-    async def test_five_second_buzz_window_times_out_to_a_dead_tossup(self):
+    async def test_editing_a_bossup_row_recomputes_its_tossup_score(self):
         moderator = ScienceBowlModerator(use_audio=False, manual_reader=True)
-        task = asyncio.create_task(moderator._handle_manual_tossup_attempt(TOSSUP, skip_read=True))
+        moderator.match_log = [
+            {"Q_Num": 1, "Team": "Team A", "Player": "A-1", "Event_Type": "TOSSUP", "Points": 4, "Correct": True},
+            {"Q_Num": 1, "Team": "Team B", "Player": "B-1", "Event_Type": "BOSSUP", "Points": 4, "Correct": True},
+        ]
 
-        await next_message(moderator, "UPDATE_QUESTION")
-        window = await next_message(moderator, "MANUAL_PHASE")
-        self.assertEqual(window["payload"]["phase"], "BUZZ_WINDOW")
+        # A roster name may contain spaces; the score is the last token.
+        await moderator.process_admin_event(Event(
+            type="EDIT_LOG_ENTRY",
+            payload={"q_num": 1, "team": "Team A", "column": "TOSSUP", "new_val": "Player 1 +4"},
+        ))
+        self.assertEqual(moderator.match_log[0]["Player"], "Player 1")
+        self.assertEqual(moderator.match_log[0]["Points"], 4)
 
-        result = await asyncio.wait_for(task, 7)
-        self.assertEqual(result, (None, False, False, False, 0.0, ""))
-        idle = await next_message(moderator, "MANUAL_PHASE")
-        self.assertEqual(idle["payload"]["phase"], "IDLE")
+        await moderator.process_admin_event(Event(
+            type="EDIT_LOG_ENTRY",
+            payload={"q_num": 1, "team": "Team B", "column": "BONUS", "new_val": "Player 2 -4"},
+        ))
+
+        bossup = moderator.match_log[1]
+        self.assertEqual(bossup["Player"], "Player 2")
+        self.assertEqual(bossup["Points"], -4)
+        self.assertFalse(bossup["Correct"])
+        self.assertTrue(bossup["Edited"])
+        self.assertEqual(moderator.state.team_a_score, 4)
+        self.assertEqual(moderator.state.team_b_score, -4)
 
     async def test_bonus_read_starts_the_twenty_second_confer_clock(self):
         moderator = ScienceBowlModerator(use_audio=False, manual_reader=True)
@@ -332,11 +349,266 @@ class ManualReaderServerTests(unittest.IsolatedAsyncioTestCase):
             await task
 
 
+class ManualReaderTimingAndBossupFlowTests(unittest.IsolatedAsyncioTestCase):
+    """Rules through the real game loop: no rebound, no tossup timer, bossup."""
+
+    def _moderator(self):
+        return ScienceBowlModerator(
+            use_audio=False, manual_reader=True, initial_bank=[TOSSUP_WITH_BONUS, TOSSUP_WITH_BONUS]
+        )
+
+    async def _until(self, moderator, predicate, timeout=5.0):
+        seen = []
+        deadline = asyncio.get_running_loop().time() + timeout
+        while True:
+            remaining = deadline - asyncio.get_running_loop().time()
+            if remaining <= 0:
+                self.fail("Timed out waiting for the game loop")
+            message = await asyncio.wait_for(moderator.outbound_queue.get(), remaining)
+            seen.append(message)
+            if predicate(message):
+                return seen
+
+    async def _ui(self, moderator, show, timeout=5.0):
+        return await self._until(
+            moderator,
+            lambda message: message.get("type") == "UI_STATE" and message.get("payload", {}).get("show") == show,
+            timeout,
+        )
+
+    async def _phase(self, moderator, phase, timeout=5.0):
+        return await self._until(
+            moderator,
+            lambda message: message.get("type") == "MANUAL_PHASE" and message.get("payload", {}).get("phase") == phase,
+            timeout,
+        )
+
+    async def _buzz_and_judge(self, moderator, team, seat, word, correct):
+        moderator.inbound_queue.put_nowait(Event(type="BUZZ", payload={"team": team, "player": seat}))
+        await self._until(moderator, lambda message: message.get("type") == "BUZZ")
+        await self._phase(moderator, "ANSWERING")
+        moderator.inbound_queue.put_nowait(
+            Event(type="LOG_BUZZPOINT", payload={"buzzpoint": word, "after_read": False})
+        )
+        await self._until(moderator, lambda message: message.get("type") == "BUZZPOINT_SET")
+        moderator.inbound_queue.put_nowait(Event(type="FORCE_JUDGMENT", payload={"correct": correct}))
+
+    async def _play_wrong_bossup(self, word, after_read, rebound_wrong=False):
+        moderator = self._moderator()
+        task = asyncio.create_task(moderator.run_game_loop())
+        try:
+            await self._ui(moderator, "TOSSUP")
+            moderator.inbound_queue.put_nowait(Event(type="MANUAL_START_TOSSUP", payload={}))
+            await self._phase(moderator, "READING")
+            await self._buzz_and_judge(moderator, "Team A", "A-1", "capital", True)
+            await self._ui(moderator, "BONUS")
+
+            moderator.inbound_queue.put_nowait(Event(type="MANUAL_START_BOSSUP", payload={}))
+            await self._until(
+                moderator,
+                lambda message: message.get("type") == "UPDATE_QUESTION"
+                and message.get("payload", {}).get("raw_text") == BONUS["bonus_text"],
+            )
+            await self._phase(moderator, "READING")
+            moderator.inbound_queue.put_nowait(Event(type="BUZZ", payload={"team": "Team B", "player": "B-1"}))
+            await self._until(moderator, lambda message: message.get("type") == "BUZZ")
+            await self._phase(moderator, "ANSWERING")
+            moderator.inbound_queue.put_nowait(
+                Event(type="LOG_BUZZPOINT", payload={"buzzpoint": word, "after_read": after_read})
+            )
+            await self._until(moderator, lambda message: message.get("type") == "BUZZPOINT_SET")
+            moderator.inbound_queue.put_nowait(Event(type="FORCE_JUDGMENT", payload={"correct": False}))
+            # The bossup stays live for the other team, with no clock. Wait for that
+            # rebound to open, then mark it dead so the question can advance.
+            await self._until(
+                moderator,
+                lambda message: message.get("type") == "UPDATE_QUESTION"
+                and message.get("payload", {}).get("allowed_team") == "Team A",
+            )
+            if rebound_wrong:
+                # The full read carries into the rebound: a wrong answer is 0, not -4.
+                moderator.inbound_queue.put_nowait(Event(type="BUZZ", payload={"team": "Team A", "player": "A-1"}))
+                await self._until(moderator, lambda message: message.get("type") == "BUZZ")
+                moderator.inbound_queue.put_nowait(Event(type="FORCE_JUDGMENT", payload={"correct": False}))
+            else:
+                moderator.inbound_queue.put_nowait(Event(type="DEAD_TOSSUP", payload={}))
+            await self._ui(moderator, "TOSSUP")
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        return moderator
+
+    async def test_a_wrong_bossup_interrupt_is_a_four_point_neg(self):
+        moderator = await self._play_wrong_bossup("river", False)
+        self.assertEqual(moderator.state.team_a_score, 4)
+        self.assertEqual(moderator.state.team_b_score, -4)
+        bossup = next(entry for entry in moderator.match_log if entry["Event_Type"] == "BOSSUP")
+        self.assertEqual(bossup["Points"], -4)
+
+    async def test_a_full_read_wrong_bossup_is_zero(self):
+        moderator = await self._play_wrong_bossup("Full Read", True)
+        self.assertEqual(moderator.state.team_a_score, 4)
+        self.assertEqual(moderator.state.team_b_score, 0)
+        bossup = next(entry for entry in moderator.match_log if entry["Event_Type"] == "BOSSUP")
+        self.assertEqual(bossup["Points"], 0)
+
+    async def test_a_full_read_wrong_bossup_rebound_is_zero(self):
+        """The other team gets the bossup chance without losing the full-read state."""
+        moderator = await self._play_wrong_bossup("Full Read", True, rebound_wrong=True)
+        self.assertEqual(moderator.state.team_a_score, 4)
+        self.assertEqual(moderator.state.team_b_score, 0)
+        bossup_points = [entry["Points"] for entry in moderator.match_log if entry["Event_Type"] == "BOSSUP"]
+        self.assertEqual(bossup_points, [0, 0])
+        self.assertFalse(any(entry["Points"] == -4 for entry in moderator.match_log))
+
+    async def test_a_wrong_answer_keeps_the_other_team_live_without_a_clock(self):
+        moderator = self._moderator()
+        task = asyncio.create_task(moderator.run_game_loop())
+        try:
+            await self._ui(moderator, "TOSSUP")
+            moderator.inbound_queue.put_nowait(Event(type="MANUAL_START_TOSSUP", payload={}))
+            await self._phase(moderator, "READING")
+            await self._buzz_and_judge(moderator, "Team A", "A-1", "capital", False)
+            await self._until(
+                moderator,
+                lambda message: message.get("type") == "UPDATE_QUESTION"
+                and message.get("payload", {}).get("allowed_team") == "Team B",
+            )
+            moderator.inbound_queue.put_nowait(Event(type="DEAD_TOSSUP", payload={}))
+            seen = await self._ui(moderator, "TOSSUP")
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+        self.assertFalse(any(
+            message.get("type") == "UI_STATE" and message.get("payload", {}).get("show") == "REREAD"
+            for message in seen
+        ))
+        self.assertFalse(any(
+            message.get("type") == "MANUAL_PHASE" and message.get("payload", {}).get("phase") == "BUZZ_WINDOW"
+            for message in seen
+        ))
+        self.assertEqual(moderator.state.team_a_score, -4)
+        tossups = [entry for entry in moderator.match_log if entry["Event_Type"] == "TOSSUP"]
+        self.assertEqual(len(tossups), 1)
+        self.assertEqual(tossups[0]["Points"], -4)
+
+    async def test_a_full_read_wrong_answer_is_zero_and_stays_live_until_dead(self):
+        moderator = self._moderator()
+        task = asyncio.create_task(moderator.run_game_loop())
+        try:
+            await self._ui(moderator, "TOSSUP")
+            moderator.inbound_queue.put_nowait(Event(type="MANUAL_START_TOSSUP", payload={}))
+            await self._phase(moderator, "READING")
+            moderator.inbound_queue.put_nowait(Event(type="BUZZ", payload={"team": "Team A", "player": "A-1"}))
+            await self._until(moderator, lambda message: message.get("type") == "BUZZ")
+            await self._phase(moderator, "ANSWERING")
+            moderator.inbound_queue.put_nowait(
+                Event(type="LOG_BUZZPOINT", payload={"buzzpoint": "Full Read", "after_read": True})
+            )
+            await self._until(moderator, lambda message: message.get("type") == "BUZZPOINT_SET")
+            moderator.inbound_queue.put_nowait(Event(type="FORCE_JUDGMENT", payload={"correct": False}))
+            await self._until(
+                moderator,
+                lambda message: message.get("type") == "UPDATE_QUESTION"
+                and message.get("payload", {}).get("allowed_team") == "Team B",
+            )
+            moderator.inbound_queue.put_nowait(Event(type="DEAD_TOSSUP", payload={}))
+            seen = await self._ui(moderator, "TOSSUP")
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+        self.assertFalse(any(
+            message.get("type") == "UI_STATE" and message.get("payload", {}).get("show") == "REREAD"
+            for message in seen
+        ))
+        self.assertFalse(any(
+            message.get("type") == "MANUAL_PHASE" and message.get("payload", {}).get("phase") == "BUZZ_WINDOW"
+            for message in seen
+        ))
+        self.assertEqual(moderator.state.team_a_score, 0)
+        tossups = [entry for entry in moderator.match_log if entry["Event_Type"] == "TOSSUP"]
+        self.assertEqual(len(tossups), 1)
+        self.assertEqual(tossups[0]["Points"], 0)
+
+    async def test_a_tossup_without_bonus_text_offers_no_bossup(self):
+        moderator = ScienceBowlModerator(use_audio=False, manual_reader=True, initial_bank=[TOSSUP, TOSSUP])
+        task = asyncio.create_task(moderator.run_game_loop())
+        try:
+            await self._ui(moderator, "TOSSUP")
+            moderator.inbound_queue.put_nowait(Event(type="MANUAL_START_TOSSUP", payload={}))
+            await self._phase(moderator, "READING")
+            await self._buzz_and_judge(moderator, "Team A", "A-1", "capital", True)
+
+            bonus_seen = await self._ui(moderator, "BONUS")
+            bonus_state = [message for message in bonus_seen if message.get("type") == "UI_STATE"][-1]
+            self.assertFalse(bonus_state["payload"].get("bossup"))
+
+            # A forged/duplicate bossup must not start anything.
+            moderator.inbound_queue.put_nowait(Event(type="MANUAL_START_BOSSUP", payload={}))
+            await self._until(
+                moderator,
+                lambda message: message.get("type") == "UPDATE_STATUS"
+                and "no bonus text" in message.get("payload", {}).get("text", ""),
+            )
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+        self.assertEqual(moderator.current_q_idx, 0)
+        self.assertNotIn("BOSSUP", [entry["Event_Type"] for entry in moderator.match_log])
+
+    async def test_a_bossup_plays_the_bonus_as_a_tossup_and_no_bonus_follows(self):
+        moderator = self._moderator()
+        task = asyncio.create_task(moderator.run_game_loop())
+        try:
+            await self._ui(moderator, "TOSSUP")
+            moderator.inbound_queue.put_nowait(Event(type="MANUAL_START_TOSSUP", payload={}))
+            await self._phase(moderator, "READING")
+            await self._buzz_and_judge(moderator, "Team A", "A-1", "capital", True)
+
+            bonus_seen = await self._ui(moderator, "BONUS")
+            bonus_state = [message for message in bonus_seen if message.get("type") == "UI_STATE"][-1]
+            self.assertTrue(bonus_state["payload"].get("bossup"))
+            self.assertEqual(moderator.manual_question.get("phase"), "BONUS")
+            self.assertEqual(moderator.manual_question.get("raw_text"), BONUS["bonus_text"])
+            self.assertEqual(moderator.manual_phase.get("phase"), "BONUS_READY")
+            self.assertEqual(moderator.snapshot()["question"]["phase"], "BONUS")
+
+            moderator.inbound_queue.put_nowait(Event(type="MANUAL_START_BOSSUP", payload={}))
+            question_seen = await self._until(
+                moderator,
+                lambda message: message.get("type") == "UPDATE_QUESTION"
+                and message.get("payload", {}).get("raw_text") == BONUS["bonus_text"],
+            )
+            bossup_question = [message for message in question_seen if message.get("type") == "UPDATE_QUESTION"][-1]
+            self.assertEqual(bossup_question["payload"]["phase"], "TOSSUP")
+            self.assertTrue(bossup_question["payload"]["manual"])
+
+            await self._phase(moderator, "READING")
+            await self._buzz_and_judge(moderator, "Team B", "B-1", "river", True)
+            await self._ui(moderator, "TOSSUP")
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+        self.assertEqual(moderator.state.team_a_score, 4)
+        self.assertEqual(moderator.state.team_b_score, 4)
+        event_types = [entry["Event_Type"] for entry in moderator.match_log]
+        self.assertIn("TOSSUP", event_types)
+        self.assertIn("BOSSUP", event_types)
+        self.assertNotIn("BONUS", event_types)
+        bossup = next(entry for entry in moderator.match_log if entry["Event_Type"] == "BOSSUP")
+        self.assertEqual(bossup["Team"], "Team B")
+        self.assertEqual(bossup["Points"], 4)
+
+
 class ManualReaderSeatTests(unittest.TestCase):
     class FakeModerator:
         def __init__(self):
             self.inbound_queue = asyncio.Queue()
-            self.manual_phase = {"phase": "ANSWERING", "seconds": 4.0, "started_at": 0}
+            self.manual_phase = {"phase": "ANSWERING", "seconds": None, "started_at": 0}
 
     class FakeConnection:
         def __init__(self):
@@ -425,6 +697,7 @@ class ManualReaderPageTests(unittest.TestCase):
             'id="btn-manual-bonus-read"',
             'id="btn-start-tossup"',
             'id="btn-start-bonus"',
+            'id="btn-start-bossup"',
             'id="btn-override-last-question"',
             'id="btn-end-match"',
         ):
@@ -460,6 +733,23 @@ class ManualReaderPageTests(unittest.TestCase):
         clock_at = INDEX_SOURCE.index('id="manual-clock-wrap"')
         self.assertLess(INDEX_SOURCE.index('id="match-layout"'), clock_at)
         self.assertLess(clock_at, INDEX_SOURCE.index('class="match-scoreboard"'))
+
+    def test_in_person_tossups_are_untimed_and_a_bossup_replaces_the_bonus(self):
+        self.assertNotIn("BUZZ_WINDOW", MANUAL_SOURCE)
+        self.assertNotIn("startAnswerTimer", MANUAL_SOURCE)
+        self.assertNotIn("setBuzzWindowTimer", MANUAL_SOURCE)
+        self.assertIn("phase === 'BONUS_CONFER'", MANUAL_SOURCE)
+        self.assertNotIn("manual-read-clock", INDEX_SOURCE)
+        self.assertNotIn("startReadClock", MANUAL_SOURCE)
+        self.assertNotIn("readClockInterval", MANUAL_SOURCE)
+        self.assertIn('id="btn-start-bossup"', INDEX_SOURCE)
+        self.assertIn("sendEvent('MANUAL_START_BOSSUP')", INDEX_SOURCE)
+        self.assertIn("if (payload.show === 'BONUS' && payload.bossup)", UI_SOURCE)
+        self.assertIn("No tossup timer", INDEX_SOURCE)
+        self.assertNotIn("Read stopwatch", INDEX_SOURCE)
+        self.assertIn("Read aloud", INDEX_SOURCE)
+        self.assertIn("Bossup", INDEX_SOURCE)
+        self.assertIn("BOSSUP", SOCKET_SOURCE)
 
     def test_packet_words_are_text_not_markup(self):
         self.assertIn("document.createElement('button')", MANUAL_SOURCE)

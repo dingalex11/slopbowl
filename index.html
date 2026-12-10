@@ -5,60 +5,13 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>SLOPBOWL | Academic Competition Platform & Moderation Engine</title>
 
-  <!-- PDF.js for Client-Side PDF Parsing -->
-  <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/2.16.105/pdf.min.js"></script>
+  <!-- Vendored assets: a human-judge room must load with no internet access. -->
+  <script src="/static/vendor/pdfjs/pdf.min.js"></script>
   <script>
-    pdfjsLib.GlobalWorkerOptions.workerSrc = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/2.16.105/pdf.worker.min.js';
+    pdfjsLib.GlobalWorkerOptions.workerSrc = '/static/vendor/pdfjs/pdf.worker.min.js';
   </script>
 
-  <!-- Tailwind CSS via CDN -->
-  <script src="https://cdn.tailwindcss.com"></script>
-
-  <!-- Google Fonts: Space Grotesk, JetBrains Mono, Inter -->
-  <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700;800&family=Space+Grotesk:wght@500;600;700;800&display=swap" rel="stylesheet">
-
-  <script>
-    tailwind.config = {
-      darkMode: 'class',
-      theme: {
-        extend: {
-          colors: {
-            oled: '#000000',
-            panel: '#05080e',
-            panelHover: '#0b111e',
-            surface: '#0f172a',
-            borderDark: '#162238',
-            neonCyan: '#00f3ff',
-            neonAmber: '#ffaa00',
-            neonGreen: '#00ff66',
-            neonPink: '#ff0055',
-            neonPurple: '#b026ff',
-            isodark: '#121214',
-            isopanel: '#1c1c20',
-            isocard: '#25252a',
-            isoborder: '#2e2e38',
-            teamA: { DEFAULT: '#2dd4bf', dark: '#115e59', glow: 'rgba(45, 212, 191, 0.15)' },
-            teamB: { DEFAULT: '#fbbf24', dark: '#78350f', glow: 'rgba(251, 191, 36, 0.15)' }
-          },
-          fontFamily: {
-            sans: ['Inter', 'sans-serif'],
-            mono: ['"JetBrains Mono"', 'monospace'],
-            display: ['"Space Grotesk"', 'sans-serif']
-          },
-          boxShadow: {
-            'neon-cyan': '0 0 16px rgba(0, 243, 255, 0.45)',
-            'neon-cyan-lg': '0 0 30px rgba(0, 243, 255, 0.65)',
-            'neon-amber': '0 0 16px rgba(255, 170, 0, 0.45)',
-            'neon-green': '0 0 16px rgba(0, 255, 102, 0.45)',
-            'neon-pink': '0 0 16px rgba(255, 0, 85, 0.45)',
-            'inner-glow': 'inset 0 0 15px rgba(0, 243, 255, 0.2)'
-          }
-        }
-      }
-    }
-  </script>
+  <link rel="stylesheet" href="/static/css/tailwind.css">
 
   <style>
     :root {
@@ -316,7 +269,7 @@
           </div>
           <h3 class="text-xl font-bold text-white mb-2 group-hover:text-neonCyan transition font-display">Manual Read</h3>
           <p class="text-xs text-slate-400 leading-relaxed font-sans">
-            An in-person bout with a human reader: named click-to-buzz controls, buzzpoint marking, and live read / buzz / answer clocks.
+            An in-person bout with a human reader: named click-to-buzz controls, buzzpoint marking, untimed tossups and a 20-second bonus confer clock.
           </p>
           <div class="mt-6 flex items-center text-xs font-mono text-neonCyan group-hover:translate-x-1 transition font-bold">
             Configure match station &rarr;
@@ -519,6 +472,7 @@
             </button>
             <span id="bank-file-name" class="text-xs text-neonAmber font-mono font-bold animate-pulse">No packet loaded. Browse a JSON file or use the BANK tools.</span>
           </div>
+          <div id="packet-preflight-panel" class="mt-3 hidden"></div>
         </div>
 
         <!-- Rosters -->
@@ -569,13 +523,22 @@
             <div class="bg-black border border-borderDark rounded-xl p-3">
               <p class="text-[10px] text-slate-500 uppercase tracking-widest mb-2">Clock set</p>
               <ul class="space-y-1 text-[11px] text-slate-400">
-                <li>Read stopwatch &mdash; runs while you read</li>
-                <li>4s answer clock &mdash; starts when a buzz lands</li>
-                <li>Rebound only &mdash; 5s window after a wrong interrupt</li>
-                <li>20s bonus confer &mdash; starts with <span class="text-neonAmber">Bonus read</span></li>
+                <li>Read aloud &mdash; buzzes stay live until the verdict</li>
+                <li>No tossup timer &mdash; the verdict ends the question</li>
+                <li>Bossup &mdash; converts the bonus into a tossup</li>
+                <li>20s bonus confer &mdash; the only countdown</li>
               </ul>
             </div>
-            <p class="text-[10px] text-slate-500">Sign in once and the match opens directly. No room code.</p>
+            <label class="flex items-start gap-2 cursor-pointer">
+              <input type="checkbox" id="manual-offline-mode" class="mt-0.5 accent-cyan-400">
+              <span><b class="text-neonCyan">Offline local match</b><br><span class="text-slate-400">No account or internet needed. Uses this computer only.</span></span>
+            </label>
+            <div class="flex flex-wrap gap-2 pt-1">
+              <button type="button" id="btn-resume-local-match" onclick="LocalMode.resume()" class="hidden bg-black border border-neonAmber text-neonAmber px-3 py-1.5 rounded-lg text-[10px] font-mono font-bold">Resume saved local match</button>
+              <button type="button" id="btn-manual-preflight" onclick="runManualPreflight()" class="bg-black border border-neonGreen/60 text-neonGreen px-3 py-1.5 rounded-lg text-[10px] font-mono font-bold">Device check</button>
+            </div>
+            <div id="manual-preflight-status" class="hidden text-[10px] font-mono space-y-1" role="status"></div>
+            <p class="text-[10px] text-slate-500">Signed in, the match opens directly. No room code.</p>
           </div>
         </div>
 
@@ -591,10 +554,11 @@
             <div class="bg-black border border-borderDark rounded-xl p-3">
               <p class="text-[10px] text-slate-500 uppercase tracking-widest mb-2">Clock set</p>
               <ul class="space-y-1 text-[11px] text-slate-400">
-                <li>AI read &mdash; live 5s buzz window</li>
-                <li>4s answer clock &mdash; starts when a buzz lands</li>
-                <li>Rebound only &mdash; 5s after a wrong interrupt</li>
-                <li>20s bonus confer &mdash; captain answers</li>
+                <li>AI read &mdash; buzzes stay live until a buzz or Dead tossup</li>
+                <li>No tossup countdown &mdash; Submit answer when the player speaks</li>
+                <li>No rebound &mdash; a wrong answer ends the question</li>
+                <li>Bossup &mdash; converts the bonus into a tossup</li>
+                <li>20s bonus confer &mdash; the only countdown</li>
               </ul>
             </div>
             <p class="text-[10px] text-slate-500">Sign in once and the match opens directly. No room code.</p>
@@ -720,9 +684,9 @@
               <span id="side-team-a-name" class="side-team-name">TEAM A</span>
               <span class="side-team-count">ROSTER</span>
             </div>
-            <p class="side-roster-note">CLICK THE PLAYER WHO BUZZED</p>
+            <p class="side-roster-note">CLICK THE PLAYER WHO BUZZED · KEYS 1–5 / 6–0</p>
             <div id="manual-team-a-buzzers" class="side-buzzer-list"></div>
-            <p id="manual-buzz-hint" class="side-buzz-hint">Buzz buttons unlock during the 5-second window.</p>
+            <p id="manual-buzz-hint" class="side-buzz-hint">Buzz buttons unlock while the tossup is read.</p>
           </aside>
 
           <!-- CENTER MATCH STAGE -->
@@ -733,7 +697,10 @@
                 <span id="stage-type-badge" class="stage-tag stage-tag-amber">MANUAL READER</span>
                 <span id="hud-question-kind" class="stage-tag stage-tag-plain">TOSS-UP</span>
                 <button type="button" id="btn-hud-camera" class="stage-tag stage-tag-plain stage-cam-toggle hidden" onclick="CameraBuzz.toggle()" aria-pressed="false" title="Toggle camera buzz">CAM OFF</button>
-                <span id="header-status" class="hidden">READY</span>
+                <button type="button" id="btn-manual-large-text" class="stage-tag stage-tag-plain stage-cam-toggle" onclick="ManualReader.toggleLargeText()" aria-pressed="false" title="Toggle large projector text">TEXT</button>
+                <button type="button" id="btn-manual-fullscreen" class="stage-tag stage-tag-plain stage-cam-toggle" onclick="ManualReader.toggleFullscreen()" title="Toggle fullscreen">FULL</button>
+                <!-- Socket state stays on the stage; the bonus clock appears only while it runs. -->
+                <span id="header-status" class="stage-tag stage-tag-plain" role="status" aria-live="polite">READY</span>
               </div>
 
               <div id="manual-reader-panel" class="match-reader-panel">
@@ -778,6 +745,16 @@
                 </button>
               </div>
 
+              <!-- In-person AI station: operator controls for the untimed tossup. -->
+              <div id="ai-tossup-actions" class="match-read-actions hidden">
+                <button type="button" id="btn-ai-submit-answer" onclick="submitAnswer()">
+                  Submit answer
+                </button>
+                <button type="button" id="btn-ai-dead-tossup" onclick="deadAiTossup()">
+                  Dead tossup
+                </button>
+              </div>
+
               <div class="match-card-actions">
                 <div class="match-start-buttons">
                   <button id="btn-start-tossup" onclick="sendEvent('MANUAL_START_TOSSUP')" class="hidden">
@@ -788,6 +765,9 @@
                   </button>
                   <button id="btn-start-bonus" onclick="sendEvent('MANUAL_START_BONUS')" class="hidden">
                     &#9654; Start Bonus
+                  </button>
+                  <button id="btn-start-bossup" onclick="sendEvent('MANUAL_START_BOSSUP')" class="hidden" title="Play this question's bonus as a tossup instead">
+                    &#9889; Bossup
                   </button>
                   <button id="btn-override-last-question" onclick="requestOverrideLastQuestion()" class="hidden">
                     Override Last Question
@@ -823,7 +803,7 @@
           </aside>
         </div>
 
-        <!-- LIVE CLOCK: answer, rebound and bonus confer only. -->
+        <!-- LIVE CLOCK: the bonus confer clock is the only in-person countdown. -->
         <div id="manual-clock-wrap" class="match-clock-strip hidden">
           <span id="action-timer-label" class="match-clock-label">CLOCK</span>
           <div id="action-timer-box" class="match-clock-box"><span id="action-timer-display">--</span></div>
@@ -1458,6 +1438,7 @@
               <button type="button" id="buk-captain-link" class="hidden px-2.5 py-1 bg-black border border-borderDark text-slate-400 hover:text-neonCyan hover:border-neonCyan text-[10px] font-mono font-black uppercase rounded-lg active:scale-95 transition">Copy link</button>
             </div>
             <p id="buk-captain-status" class="mt-1 text-[11px] font-mono text-slate-500"></p>
+            <div id="buk-captain-preflight" class="mt-2 hidden"></div>
 
             <div class="mt-5 pt-4 border-t border-borderDark">
               <p class="text-xs font-mono font-black text-neonAmber uppercase tracking-widest mb-2">Captain &bull; the board</p>
@@ -1929,6 +1910,9 @@
   <!-- The router loads first: everything after it navigates by URL. -->
   <script src="/static/js/router.js"></script>
   <script src="/static/js/slopbowl_ui.js"></script>
+  <script src="/static/js/local_mode.js"></script>
+  <script src="/static/js/packet_preflight.js"></script>
+  <script src="/static/js/preflight.js"></script>
   <script src="/static/js/ui.js"></script>
   <script src="/static/js/manual_reader.js"></script>
   <script src="/static/js/match_summary.js"></script>

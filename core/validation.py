@@ -144,7 +144,11 @@ def validate_client_event(event_type: Any, payload: Any) -> dict[str, Any]:
         if payload.get("mode") not in ("stations", "moderator"):
             raise ValueError("Reading mode must be 'stations' or 'moderator'")
     elif event_type == "AUTH_INIT":
+        if set(payload) - {"api_key", "local_token", "id_token"}:
+            raise ValueError("Unsupported authentication fields")
         _bounded_string(payload.get("api_key", ""), "API key", 256, allow_empty=True)
+        if "local_token" in payload:
+            _bounded_string(payload.get("local_token"), "local token", 256)
     elif event_type == "PAUSE_MATCH" and not isinstance(payload.get("paused"), bool):
         raise ValueError("Pause state must be true or false")
     elif event_type == "SET_CAMERA_BUZZ":
