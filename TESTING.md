@@ -26,7 +26,7 @@ lands, while `tests/test_challenge_integrity.py` covers a failing bank write dir
 
 ### Prerequisites
 
-- Java 17 or newer
+- Java 25 or newer (current `firebase-tools` requires it)
 - [Firebase CLI](https://firebase.google.com/docs/cli): `npm install -g firebase-tools`
 
 `firebase.json` pins the emulator to `127.0.0.1:8080`.

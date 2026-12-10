@@ -7,7 +7,20 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 load_dotenv(PROJECT_ROOT / ".env")
 
 FIREBASE_PROJECT_ID = os.getenv("FIREBASE_PROJECT_ID", "slopbowl-fe316")
-APP_ENV = os.getenv("APP_ENV", "development").lower()
+
+
+def _app_env():
+    explicit = os.getenv("APP_ENV")
+    if explicit:
+        return explicit.strip().lower()
+    # Render sets RENDER=true on every service. Default a hosted service to
+    # production so local-room creation is loopback-only unless APP_ENV says otherwise.
+    if os.getenv("RENDER", "").strip().lower() in {"1", "true", "yes"}:
+        return "production"
+    return "development"
+
+
+APP_ENV = _app_env()
 MAX_ROOMS = int(os.getenv("MAX_ROOMS", "100"))
 # Rooms close after this much time with no player action (10 minutes by default).
 ROOM_IDLE_TTL_SECONDS = int(os.getenv("ROOM_IDLE_TTL_SECONDS", "600"))
