@@ -122,10 +122,14 @@ function processCSVData(csvText, fileName) {
         const team = row['Team'];
         const player = row['Player'];
         if (!team || !eventType) return;
-        fileTeams.add(team);
+        // Dead tossups and challenges log Team "None". Keep their question in the
+        // heard count, but never show a fake None team in Team Performance.
+        const isFakeTeam = String(team).trim() === 'None';
         // A manual score adjustment is not a tossup heard.
         if (row['Q_Num'] && eventType !== 'MANUAL_OVERRIDE') fileQuestions.add(row['Q_Num']);
         if (eventType === 'BOSSUP' && row['Q_Num']) fileBossups.add(row['Q_Num']);
+        if (isFakeTeam) return;
+        fileTeams.add(team);
 
         const points = parseInt(row['Points']) || 0;
         const isCorrect = row['Correct'] === 'True';
