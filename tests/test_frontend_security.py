@@ -25,8 +25,8 @@ class FrontendSecurityTests(unittest.TestCase):
 
     def test_team_ppth_counts_each_question_once_and_a_bossup_once_more(self):
         source = (ROOT / "static/js/analytics.js").read_text(encoding="utf-8")
-        self.assertIn("fileQuestions.add(row['Q_Num'])", source)
-        self.assertIn("fileBossups.add(row['Q_Num'])", source)
+        self.assertIn("fileQuestions.add(qNum)", source)
+        self.assertIn("fileBossups.add(qNum)", source)
         self.assertIn("stats.heard.add(`${fileName}:${qNum}`)", source)
         self.assertIn("stats.heard.add(`${fileName}:bossup:${qNum}`)", source)
         self.assertIn("data.tossup_points / data.heard.size", source)

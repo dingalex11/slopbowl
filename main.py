@@ -150,6 +150,10 @@ class ScienceBowlModerator:
         # split by category and question type after the room is gone.
         self.current_question_category = ""
         self.current_question_type = ""
+        self.current_question_text = ""
+        self.current_question_answer = ""
+        self.current_question_bonus_text = ""
+        self.current_question_bonus_answer = ""
 
     def snapshot(self) -> dict:
         """Serialize the recoverable match state. No live coroutine objects are included."""
@@ -218,9 +222,7 @@ class ScienceBowlModerator:
         except (TypeError, ValueError):
             self.current_q_idx = 0
         if 0 <= self.current_q_idx < len(self.question_bank):
-            restored_question = self.question_bank[self.current_q_idx]
-            self.current_question_category = str(restored_question.get("category", "GENERAL") or "GENERAL").strip()
-            self.current_question_type = str(restored_question.get("type", "") or "").strip()
+            self._set_question_csv_metadata(self.question_bank[self.current_q_idx])
         self.match_log = [dict(row) for row in data.get("match_log", []) if isinstance(row, dict)]
         scores = data.get("scores") if isinstance(data.get("scores"), dict) else {}
         try:
@@ -364,6 +366,23 @@ class ScienceBowlModerator:
         self.answering_user_id = None
         self.answer_audio_open = False
         await asyncio.sleep(2)
+
+    def _roster_player_name(self, raw_player: str) -> str:
+        """The name entered for a seat, or the raw label when no name exists."""
+        if self.online_mode:
+            return raw_player
+        name = str(self.custom_roster.get(raw_player) or "").strip()
+        return name or raw_player
+
+    def _bonus_player_name(self, team: str) -> str:
+        """The name entered for the team's captain, instead of the role label."""
+        if self.online_mode:
+            for participant in self.online_participants.values():
+                if participant.team == team and participant.captain and participant.player_name:
+                    return participant.player_name
+        seat = "A-C" if team == "Team A" else "B-C"
+        name = self._roster_player_name(seat)
+        return "Captain" if name == seat else name
 
     async def _advance_unjudged(self, team: str, player: str, buzzpoint: str, buzz_time: float, reason: str = ""):
         """Record a no-score question and move on; a judge outage must not become a neg."""
@@ -545,6 +564,7 @@ class ScienceBowlModerator:
         # question that was staged after the removed one.
         if self.question_bank and 0 <= self.current_q_idx < len(self.question_bank):
             replay_q = self.question_bank[self.current_q_idx]
+            self._set_question_csv_metadata(replay_q)
             replay_text = str(replay_q.get("tossup_text", "")).strip()
             replay_payload = {
                 "text": replay_text if replay_text else "[WARNING: PYTHON MEMORY HAS NO TEXT FOR THIS QUESTION]",
@@ -561,15 +581,37 @@ class ScienceBowlModerator:
         await self.outbound_queue.put({"type": "UPDATE_STATUS", "payload": {"text": f"↩️ Q{q_num} reopened — its score and log entries were removed."}})
         return True
 
+    def _reset_question_csv_metadata(self):
+        """Clear the packet fields copied onto match-log rows."""
+        self.current_question_category = ""
+        self.current_question_type = ""
+        self.current_question_text = ""
+        self.current_question_answer = ""
+        self.current_question_bonus_text = ""
+        self.current_question_bonus_answer = ""
+
+    def _set_question_csv_metadata(self, q_data):
+        """Copy the staged question onto every log row, so an exported match can
+        show the question, its answers and the exact packet text after the room is gone."""
+        question = q_data if isinstance(q_data, dict) else {}
+        self.current_question_category = str(question.get("category", "GENERAL") or "GENERAL").strip()
+        self.current_question_type = str(question.get("type", "") or "").strip()
+        self.current_question_text = str(question.get("tossup_text", "") or "").strip()
+        self.current_question_answer = str(question.get("tossup_answer", "") or "").strip()
+        self.current_question_bonus_text = str(question.get("bonus_text", "") or "").strip()
+        self.current_question_bonus_answer = str(question.get("bonus_answer", "") or "").strip()
+
     @staticmethod
     def _safe_csv_value(value):
-        if isinstance(value, str) and value[:1] in "=+-@\t\r":
+        # An empty string must stay empty: `'' in "=+-@..."` is True in Python, which used
+        # to turn every blank cell into a lone apostrophe.
+        if isinstance(value, str) and value and value[0] in "=+-@\t\r":
             return "'" + value
         return value
 
     def generate_csv(self):
         output = io.StringIO()
-        fieldnames = ["Q_Num", "Event_Type", "Team", "Player", "Correct", "Points", "Buzzpoint", "Buzz_Time", "Score_A", "Score_B", "Category", "Type"]
+        fieldnames = ["Q_Num", "Event_Type", "Team", "Player", "Correct", "Points", "Buzzpoint", "Buzz_Time", "Score_A", "Score_B", "Category", "Type", "QuestionText", "Answer", "BonusText", "BonusAnswer"]
         writer = csv.DictWriter(output, fieldnames=fieldnames)
         writer.writeheader()
         for row in self.match_log:
@@ -589,7 +631,11 @@ class ScienceBowlModerator:
             "Score_A": self.state.team_a_score,
             "Score_B": self.state.team_b_score,
             "Category": self.current_question_category,
-            "Type": self.current_question_type
+            "Type": self.current_question_type,
+            "QuestionText": self.current_question_text,
+            "Answer": self.current_question_answer,
+            "BonusText": self.current_question_bonus_text,
+            "BonusAnswer": self.current_question_bonus_answer
         }
         self.match_log.append(entry)
         # Broadcast the new log entry directly to the UI for live updating
@@ -650,8 +696,7 @@ class ScienceBowlModerator:
                 await self.outbound_queue.put({"type": "UPDATE_STATUS", "payload": {"text": f"❌ Invalid question bank: {exc}"}})
                 return
             self.current_q_idx = 0
-            self.current_question_category = ""
-            self.current_question_type = ""
+            self._reset_question_csv_metadata()
             self.state.question_number = 1
             self.state.team_a_score = 0
             self.state.team_b_score = 0
@@ -976,6 +1021,7 @@ class ScienceBowlModerator:
         the verdict ends the question. The only countdown in this mode is the bonus
         confer clock. A rebound reopens the question for the other team without a clock.
         """
+        self._set_question_csv_metadata(q_data)
         self._drop_stale_manual_events()
         tossup_text, tossup_answer, options, visual = self._manual_read_text(q_data)
         category = str(q_data.get("category", "GENERAL") or "GENERAL").strip()
@@ -1045,7 +1091,7 @@ class ScienceBowlModerator:
         raw_team = buzz_event.payload.get("team", "Unknown Team")
         raw_player = buzz_event.payload.get("player", "Captain")
         team = raw_team if self.online_mode else self.custom_teams.get(raw_team, raw_team)
-        player = raw_player if self.online_mode else self.custom_roster.get(raw_player, raw_player)
+        player = self._roster_player_name(raw_player)
         self.answering_user_id = None
         buzz_time = max(0.0, asyncio.get_running_loop().time() - self.manual_read_started)
         self.manual_after_read = bool(self.manual_read_complete)
@@ -1097,10 +1143,16 @@ class ScienceBowlModerator:
         self.state.is_interrupted = not self.manual_after_read
         self.state.transition_to(GameState.EVALUATING_TOSSUP)
         await self._set_manual_phase("IDLE")
-        return buzz_event.payload, correct, not self.manual_after_read, False, buzz_time, self.manual_buzzpoint
+        # The log and the scoresheet want the roster name the moderator entered, not
+        # the seat label the buzz button sent. The team key stays canonical so score
+        # recalculation and overrides still match "Team A"/"Team B".
+        payload = dict(buzz_event.payload)
+        payload["player"] = player
+        return payload, correct, not self.manual_after_read, False, buzz_time, self.manual_buzzpoint
 
     async def _handle_manual_bonus(self, q_data, team):
         """A bonus read by the human reader, with a manual +10/0 verdict."""
+        self._set_question_csv_metadata(q_data)
         self._drop_stale_manual_events()
         bonus_text, bonus_answer, options, visual = self._manual_read_text(q_data, bonus=True)
         category = str(q_data.get("category", "GENERAL") or "GENERAL").strip()
@@ -1234,6 +1286,7 @@ class ScienceBowlModerator:
         return await self._handle_bossup(q_data, self._handle_tossup_attempt)
 
     async def _handle_tossup_attempt(self, q_data, allowed_team=None, skip_read=False):
+        self._set_question_csv_metadata(q_data)
         tossup_text = str(q_data.get('tossup_text', '')).strip()
         tossup_answer = str(q_data.get('tossup_answer', '')).strip()
         category = str(q_data.get('category', 'GENERAL')).strip()
@@ -1425,7 +1478,7 @@ class ScienceBowlModerator:
         raw_player = buzz_event.payload.get('player', 'Captain')
         
         team = raw_team if self.online_mode else self.custom_teams.get(raw_team, raw_team)
-        player = raw_player if self.online_mode else self.custom_roster.get(raw_player, raw_player)
+        player = self._roster_player_name(raw_player)
         self.answering_user_id = buzz_event.payload.get("user_id") if self.online_mode else None
         
         self.state.transition_to(GameState.LISTENING_TOSSUP_ANSWER) 
@@ -1565,6 +1618,7 @@ class ScienceBowlModerator:
             
         self.current_reading_id = None
         payload = dict(buzz_event.payload)
+        payload["player"] = player
         if judge_failure is not None:
             # A lost judge is not a lost answer: the caller must leave it unjudged.
             payload["judge_unavailable"] = judge_failure
@@ -1598,8 +1652,7 @@ class ScienceBowlModerator:
                         await asyncio.sleep(1)
                         continue
                     q_data = self.question_bank[self.current_q_idx]
-                    self.current_question_category = str(q_data.get("category", "GENERAL") or "GENERAL").strip()
-                    self.current_question_type = str(q_data.get("type", "") or "").strip()
+                    self._set_question_csv_metadata(q_data)
                 
                     await self.outbound_queue.put({"type": "UPDATE_STATUS", "payload": {"text": f"✅ Ready for Q{self.current_q_idx+1}. Click 'Start Tossup'"}})
                 
@@ -1893,11 +1946,12 @@ class ScienceBowlModerator:
                         self.state.transition_to(GameState.EVALUATING_BONUS)
                         self.state.apply_bonus_points(bool(bonus_correct))
                         bonus_ans_text = str(q_data.get('bonus_answer', ''))
+                        bonus_player = self._bonus_player_name(bonus_earned_by)
                         if bonus_correct:
-                            await self.log_event("BONUS", bonus_earned_by, "Captain", True, 10, "Full Read", 0.0)
+                            await self.log_event("BONUS", bonus_earned_by, bonus_player, True, 10, "Full Read", 0.0)
                             await self.outbound_queue.put({"type": "UPDATE_STATUS", "payload": {"text": "✅ Bonus Correct! +10 points."}})
                         else:
-                            await self.log_event("BONUS", bonus_earned_by, "Captain", False, 0, "Full Read", 0.0)
+                            await self.log_event("BONUS", bonus_earned_by, bonus_player, False, 0, "Full Read", 0.0)
                             await self.outbound_queue.put({"type": "UPDATE_STATUS", "payload": {"text": f"❌ Bonus Incorrect. The correct answer is {bonus_ans_text}."}})
                         await self.outbound_queue.put({"type": "UPDATE_SCORE", "payload": {"score_a": self.state.team_a_score, "score_b": self.state.team_b_score}})
 
@@ -2127,10 +2181,11 @@ class ScienceBowlModerator:
                             except JudgeUnavailable as exc:
                                 bonus_judge_failure = str(exc)
 
+                        bonus_player = self._bonus_player_name(bonus_earned_by)
                         if bonus_judge_failure is not None:
                             await self._advance_unjudged(
                                 bonus_earned_by,
-                                "Captain",
+                                bonus_player,
                                 "Full Read",
                                 0.0,
                                 bonus_judge_failure,
@@ -2139,11 +2194,11 @@ class ScienceBowlModerator:
                     
                         self.state.apply_bonus_points(bonus_correct) 
                         if bonus_correct:
-                            await self.log_event("BONUS", bonus_earned_by, "Captain", True, 10, "Full Read", 0.0)
+                            await self.log_event("BONUS", bonus_earned_by, bonus_player, True, 10, "Full Read", 0.0)
                             await self.outbound_queue.put({"type": "UPDATE_STATUS", "payload": {"text": "✅ Bonus Correct! +10 points."}})
                             await self._speak_and_wait("That is correct.")
                         else:
-                            await self.log_event("BONUS", bonus_earned_by, "Captain", False, 0, "Full Read", 0.0)
+                            await self.log_event("BONUS", bonus_earned_by, bonus_player, False, 0, "Full Read", 0.0)
                             await self.outbound_queue.put({"type": "UPDATE_STATUS", "payload": {"text": "❌ Bonus Incorrect."}})
                             await self._speak_and_wait(f"That is incorrect. The correct answer is {bonus_ans_text}.", moderator_only=True)
                         

@@ -25,6 +25,8 @@ test('offline manual match: start, read, buzz, judge, export CSV', async ({ brow
   await page.setInputFiles('#bank-file-input', PACKET);
   await expect(page.locator('#packet-preflight-panel')).toContainText(/ready/i);
   await expect(page.locator('#packet-preflight-panel')).toContainText(/First question preview/i);
+  // Enter a real name for seat A-1: the export must carry it, not the seat label.
+  await page.fill('#roster-A-1', 'Ada');
 
   await page.click('#btn-start-in-person-match');
   // The offline setup opens the HUD directly; the old BEGIN MATCH overlay stays hidden.
@@ -71,9 +73,18 @@ test('offline manual match: start, read, buzz, judge, export CSV', async ({ brow
   expect(csv).toContain('TOSSUP');
   expect(csv).toContain('Team A');
   expect(csv).toContain('-4');
+  // The first buzzer is seat A-1, whose entered roster name is Ada.
+  expect(csv).toMatch(/^1,TOSSUP,Team A,Ada,/m);
+  expect(csv).not.toContain(',A-1,');
   const csvHeader = csv.split(/\r?\n/)[0];
   expect(csvHeader).toContain('Category');
   expect(csvHeader).toContain('Type');
+  expect(csvHeader).toContain('QuestionText');
+  expect(csvHeader).toContain('Answer');
+  expect(csvHeader).toContain('BonusText');
+  expect(csvHeader).toContain('BonusAnswer');
+  // The exported row must carry the actual packet question, not just the headers.
+  expect(csv).toContain(liveQuestion.trim().slice(0, 30));
 
   const logRows = await page.evaluate(async () => {
     const room = localStorage.getItem('slopbowl.local.room.current');

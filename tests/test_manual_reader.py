@@ -17,6 +17,8 @@ What these tests protect:
 """
 
 import asyncio
+import csv
+import io
 import unittest
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
@@ -142,6 +144,44 @@ class ManualReaderServerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(buzz_text, "capital")
         self.assertTrue(moderator.state.is_interrupted)
         self.assertEqual(moderator.state.apply_tossup_points(False)["penalty_points"], -4)
+
+    async def test_buzz_rows_save_the_roster_name_not_the_seat(self):
+        moderator = ScienceBowlModerator(use_audio=False, manual_reader=True)
+        moderator.custom_teams = {"Team A": "Ravens", "Team B": "Wolves"}
+        moderator.custom_roster = {"A-1": "Ada", "A-C": "Grace", "B-1": "Bea"}
+        task = asyncio.create_task(moderator._handle_manual_tossup_attempt(TOSSUP))
+
+        await next_message(moderator, "UPDATE_QUESTION")
+        await next_message(moderator, "MANUAL_PHASE")
+
+        moderator.inbound_queue.put_nowait(
+            Event(type="BUZZ", payload={"team": "Team A", "player": "A-1"}, role="owner")
+        )
+        buzz = await next_message(moderator, "BUZZ")
+        self.assertEqual(buzz["payload"]["player"], "Ada")
+
+        moderator.inbound_queue.put_nowait(
+            Event(type="LOG_BUZZPOINT", payload={"buzzpoint": "capital", "after_read": False}, role="owner")
+        )
+        await next_message(moderator, "BUZZPOINT_SET")
+        moderator.inbound_queue.put_nowait(Event(type="FORCE_JUDGMENT", payload={"correct": True}, role="owner"))
+        payload, correct, _interrupted, _action, _buzz_time, _buzz_text = await asyncio.wait_for(task, 2)
+
+        self.assertTrue(correct)
+        self.assertEqual(payload["player"], "Ada")
+        # The team key stays canonical: score recalculation and overrides match on it.
+        self.assertEqual(payload["team"], "Team A")
+
+        await moderator.log_event("TOSSUP", payload["team"], payload["player"], True, 4, "capital", 1.0)
+        rows = list(csv.DictReader(io.StringIO(moderator.generate_csv())))
+        self.assertEqual(rows[-1]["Player"], "Ada")
+        self.assertEqual(rows[-1]["Team"], "Team A")
+        self.assertNotIn("A-1", rows[-1].values())
+
+        # A bonus row uses the entered captain name, with the old label as fallback.
+        self.assertEqual(moderator._bonus_player_name("Team A"), "Grace")
+        moderator.custom_roster = {}
+        self.assertEqual(moderator._bonus_player_name("Team A"), "Captain")
 
     async def test_end_after_a_buzz_is_full_read_zero_not_a_neg(self):
         moderator = ScienceBowlModerator(use_audio=False, manual_reader=True)
@@ -561,6 +601,7 @@ class ManualReaderTimingAndBossupFlowTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_a_bossup_plays_the_bonus_as_a_tossup_and_no_bonus_follows(self):
         moderator = self._moderator()
+        moderator.custom_roster = {"A-1": "Ada", "A-C": "Grace", "B-1": "Bea"}
         task = asyncio.create_task(moderator.run_game_loop())
         try:
             await self._ui(moderator, "TOSSUP")
@@ -599,9 +640,39 @@ class ManualReaderTimingAndBossupFlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("TOSSUP", event_types)
         self.assertIn("BOSSUP", event_types)
         self.assertNotIn("BONUS", event_types)
+        tossup = next(entry for entry in moderator.match_log if entry["Event_Type"] == "TOSSUP")
+        self.assertEqual(tossup["Player"], "Ada")
         bossup = next(entry for entry in moderator.match_log if entry["Event_Type"] == "BOSSUP")
         self.assertEqual(bossup["Team"], "Team B")
+        self.assertEqual(bossup["Player"], "Bea")
         self.assertEqual(bossup["Points"], 4)
+
+    async def test_the_bonus_row_saves_the_entered_captain_name(self):
+        moderator = self._moderator()
+        moderator.custom_roster = {"A-1": "Ada", "A-C": "Grace"}
+        task = asyncio.create_task(moderator.run_game_loop())
+        try:
+            await self._ui(moderator, "TOSSUP")
+            moderator.inbound_queue.put_nowait(Event(type="MANUAL_START_TOSSUP", payload={}))
+            await self._phase(moderator, "READING")
+            await self._buzz_and_judge(moderator, "Team A", "A-1", "capital", True)
+            await self._ui(moderator, "BONUS")
+
+            moderator.inbound_queue.put_nowait(Event(type="MANUAL_START_BONUS", payload={}))
+            await self._phase(moderator, "BONUS_READ")
+            moderator.inbound_queue.put_nowait(Event(type="MANUAL_READ_DONE", payload={}))
+            await self._phase(moderator, "BONUS_CONFER")
+            moderator.inbound_queue.put_nowait(Event(type="FORCE_JUDGMENT", payload={"correct": True}))
+            await self._ui(moderator, "TOSSUP")
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+        tossup = next(entry for entry in moderator.match_log if entry["Event_Type"] == "TOSSUP")
+        bonus = next(entry for entry in moderator.match_log if entry["Event_Type"] == "BONUS")
+        self.assertEqual(tossup["Player"], "Ada")
+        self.assertEqual(bonus["Player"], "Grace")
+        self.assertEqual(bonus["Points"], 10)
 
 
 class ManualReaderSeatTests(unittest.TestCase):
@@ -845,21 +916,37 @@ class ManualReaderLogTests(unittest.TestCase):
         self.assertIn("self.manual_buzzpoint = \"Full Read\"", source)
         self.assertIn("buzz_text", source)
 
-    def test_the_csv_carries_the_question_category_and_type(self):
+    def test_the_csv_carries_the_question_category_type_text_and_answers(self):
         moderator = ScienceBowlModerator(use_audio=False)
         moderator.current_question_category = "Life Science"
         moderator.current_question_type = "Short Answer"
+        moderator.current_question_text = "What organelle isolates the chromosomes?"
+        moderator.current_question_answer = "Nucleus"
+        moderator.current_question_bonus_text = "What protein carries oxygen?"
+        moderator.current_question_bonus_answer = "Hemoglobin"
         asyncio.run(moderator.log_event("TOSSUP", "Team A", "Alice", True, 4, "Full Read", 0.0))
         csv_text = moderator.generate_csv()
         header = csv_text.splitlines()[0]
-        self.assertIn("Category", header)
-        self.assertIn("Type", header)
+        for column in ("Category", "Type", "QuestionText", "Answer", "BonusText", "BonusAnswer"):
+            self.assertIn(column, header)
         self.assertIn("Life Science,Short Answer", csv_text)
+        self.assertIn("What organelle isolates the chromosomes?", csv_text)
+        self.assertIn("Nucleus", csv_text)
+        self.assertIn("What protein carries oxygen?", csv_text)
+        self.assertIn("Hemoglobin", csv_text)
+
+    def test_csv_guard_keeps_empty_cells_empty_and_still_guards_formulas(self):
+        self.assertEqual(ScienceBowlModerator._safe_csv_value(""), "")
+        self.assertEqual(ScienceBowlModerator._safe_csv_value("Nucleus"), "Nucleus")
+        self.assertEqual(ScienceBowlModerator._safe_csv_value("=SUM(A1)"), "'=SUM(A1)")
 
     def test_the_loop_sets_the_question_metadata_before_logging(self):
         source = (ROOT / "main.py").read_text(encoding="utf-8")
-        self.assertIn('self.current_question_category = str(q_data.get("category", "GENERAL") or "GENERAL").strip()', source)
-        self.assertIn('self.current_question_type = str(q_data.get("type", "") or "").strip()', source)
+        self.assertIn('self._set_question_csv_metadata(q_data)', source)
+        self.assertIn('self.current_question_category = str(question.get("category", "GENERAL") or "GENERAL").strip()', source)
+        self.assertIn('self.current_question_type = str(question.get("type", "") or "").strip()', source)
+        self.assertIn('self.current_question_text = str(question.get("tossup_text", "") or "").strip()', source)
+        self.assertIn('self.current_question_answer = str(question.get("tossup_answer", "") or "").strip()', source)
 
 
 if __name__ == "__main__":

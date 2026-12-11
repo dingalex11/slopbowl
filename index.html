@@ -1657,6 +1657,26 @@
       </div>
 
       <div class="mt-4 bg-black rounded-xl p-3 border border-borderDark overflow-x-auto">
+        <div class="flex flex-wrap items-baseline justify-between gap-2 mb-3">
+          <h4 class="text-xs font-bold text-slate-400 tracking-widest uppercase">Subject Breakdown</h4>
+          <span class="text-[10px] font-mono text-slate-500 uppercase">PPTUH by subject &middot; hover a cell for points and heard</span>
+        </div>
+        <table class="w-full text-left font-mono text-xs whitespace-nowrap">
+          <thead>
+            <tr id="subject-stats-head" class="border-b border-borderDark text-[10px] text-slate-500">
+              <th class="py-2 px-3">TEAM</th>
+              <th class="py-2 px-3">HEARD</th>
+              <th class="py-2 px-3">TU PTS</th>
+              <th class="py-2 px-3 text-neonGreen">PPTUH</th>
+            </tr>
+          </thead>
+          <tbody id="subject-stats-body" class="divide-y divide-borderDark text-slate-300">
+            <tr><td colspan="4" class="py-4 text-center text-slate-600">Awaiting data...</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="mt-4 bg-black rounded-xl p-3 border border-borderDark overflow-x-auto">
         <h4 class="text-xs font-bold text-slate-400 tracking-widest uppercase mb-3">Individual Analytics</h4>
         <table class="w-full text-left font-mono text-xs whitespace-nowrap">
           <thead>
@@ -1674,6 +1694,23 @@
             <tr><td colspan="7" class="py-4 text-center text-slate-600">Awaiting data...</td></tr>
           </tbody>
         </table>
+      </div>
+
+      <div class="mt-4 bg-black rounded-xl p-3 border border-borderDark">
+        <div class="flex flex-wrap items-center justify-between gap-2 mb-3">
+          <div class="flex flex-wrap items-center gap-2">
+            <h4 class="text-xs font-bold text-slate-400 tracking-widest uppercase">Question Buzzpoints</h4>
+            <span id="question-count-badge" class="bg-panel border border-borderDark text-slate-400 px-2 py-0.5 rounded text-[10px] font-mono font-bold">0 QUESTIONS</span>
+          </div>
+          <div class="flex flex-wrap items-center gap-1.5">
+            <span class="text-slate-500 font-mono text-[10px] uppercase mr-1">Subject filter</span>
+            <div id="question-subject-filters" class="flex flex-wrap gap-1"></div>
+          </div>
+        </div>
+        <p class="text-[10px] text-slate-500 font-mono mb-2">Click a question to open its full text, answer and every buzz from the CSV.</p>
+        <div id="question-buzz-list" class="space-y-2">
+          <p class="text-xs font-mono text-slate-500">Awaiting data...</p>
+        </div>
       </div>
       </div>
 

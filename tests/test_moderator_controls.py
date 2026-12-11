@@ -170,7 +170,7 @@ class ModeratorControlTests(unittest.IsolatedAsyncioTestCase):
             moderator.inbound_queue.put_nowait(Event(type="EXPORT_CSV", payload={}))
             exported = await next_of_type("DOWNLOAD_CSV")
             self.assertIn("Q_Num", exported["payload"]["csv_data"])
-            self.assertIn("Category,Type", exported["payload"]["csv_data"])
+            self.assertIn("Category,Type,QuestionText,Answer", exported["payload"]["csv_data"])
 
             # A forced end is a one-time boundary, not an event replayed every idle tick.
             await asyncio.sleep(1.2)
