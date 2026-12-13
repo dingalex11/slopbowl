@@ -31,6 +31,20 @@ class FrontendSecurityTests(unittest.TestCase):
         self.assertIn("stats.heard.add(`${fileName}:bossup:${qNum}`)", source)
         self.assertIn("data.tossup_points / data.heard.size", source)
 
+    def test_subject_table_shows_correct_negs_bonus_conversion_and_totals(self):
+        source = (ROOT / "static/js/analytics.js").read_text(encoding="utf-8")
+        index = (ROOT / "index.html").read_text(encoding="utf-8")
+        for label in ("TU CORR", "NEGS", "BONUS %"):
+            self.assertIn(label, source)
+            self.assertIn(label, index)
+        self.assertIn("ALL TEAMS", source)
+        self.assertIn("ALL TEAMS", index)
+        self.assertIn("teamQuestionStats", source)
+        self.assertIn("subjectBonusConversion", source)
+        self.assertIn("ANALYTICS_BONUS_POINT_VALUE", source)
+        self.assertIn("bucket.correct", source)
+        self.assertIn("bucket.negs", source)
+
     def test_analytics_renders_imported_values_as_text(self):
         source = (ROOT / "static/js/analytics.js").read_text(encoding="utf-8")
         self.assertIn("playerName.textContent", source)

@@ -1659,7 +1659,7 @@
       <div class="mt-4 bg-black rounded-xl p-3 border border-borderDark overflow-x-auto">
         <div class="flex flex-wrap items-baseline justify-between gap-2 mb-3">
           <h4 class="text-xs font-bold text-slate-400 tracking-widest uppercase">Subject Breakdown</h4>
-          <span class="text-[10px] font-mono text-slate-500 uppercase">PPTUH by subject &middot; hover a cell for points and heard</span>
+          <span class="text-[10px] font-mono text-slate-500 uppercase">PPTUH by subject &middot; C = correct, N = negs, B = bonus conversion &middot; hover for details</span>
         </div>
         <table class="w-full text-left font-mono text-xs whitespace-nowrap">
           <thead>
@@ -1668,12 +1668,16 @@
               <th class="py-2 px-3">HEARD</th>
               <th class="py-2 px-3">TU PTS</th>
               <th class="py-2 px-3 text-neonGreen">PPTUH</th>
+              <th class="py-2 px-3 text-teamA">TU CORR</th>
+              <th class="py-2 px-3 text-red-400">NEGS</th>
+              <th class="py-2 px-3 text-purple-300">BONUS %</th>
             </tr>
           </thead>
           <tbody id="subject-stats-body" class="divide-y divide-borderDark text-slate-300">
-            <tr><td colspan="4" class="py-4 text-center text-slate-600">Awaiting data...</td></tr>
+            <tr><td colspan="7" class="py-4 text-center text-slate-600">Awaiting data...</td></tr>
           </tbody>
         </table>
+        <p class="text-[10px] font-mono text-slate-400 mt-2">The ALL TEAMS row sums each team's attempts. A question heard by both teams counts twice. B &mdash; means no bonuses heard.</p>
       </div>
 
       <div class="mt-4 bg-black rounded-xl p-3 border border-borderDark overflow-x-auto">

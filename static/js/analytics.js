@@ -42,6 +42,8 @@ const ANALYTICS_SUBJECT_COLORS = {
     'General Science': '#94a3b8',
 };
 const ANALYTICS_SUBJECT_FALLBACK_COLORS = ['#2dd4bf', '#f472b6', '#a3e635', '#60a5fa', '#c084fc', '#fbbf24'];
+// A bonus is worth 10 points in the match rules. Keep the conversion math in one place.
+const ANALYTICS_BONUS_POINT_VALUE = 10;
 
 let globalTeamStats = {};
 let globalPlayerStats = {};
@@ -79,8 +81,8 @@ function resetAnalytics() {
     gamesProcessed.clear();
     if(teamStatsBody) teamStatsBody.innerHTML = '<tr><td colspan="8" class="py-4 text-center text-slate-600">Awaiting data...</td></tr>';
     if(playerStatsBody) playerStatsBody.innerHTML = '<tr><td colspan="7" class="py-4 text-center text-slate-600">Awaiting data...</td></tr>';
-    if(subjectStatsHead) subjectStatsHead.innerHTML = '<th class="py-2 px-3">TEAM</th><th class="py-2 px-3">HEARD</th><th class="py-2 px-3">TU PTS</th><th class="py-2 px-3 text-neonGreen">PPTUH</th>';
-    if(subjectStatsBody) subjectStatsBody.innerHTML = '<tr><td colspan="4" class="py-4 text-center text-slate-600">Awaiting data...</td></tr>';
+    if(subjectStatsHead) subjectStatsHead.innerHTML = '<th class="py-2 px-3">TEAM</th><th class="py-2 px-3">HEARD</th><th class="py-2 px-3">TU PTS</th><th class="py-2 px-3 text-neonGreen">PPTUH</th><th class="py-2 px-3 text-teamA">TU CORR</th><th class="py-2 px-3 text-red-400">NEGS</th><th class="py-2 px-3 text-purple-300">BONUS %</th>';
+    if(subjectStatsBody) subjectStatsBody.innerHTML = '<tr><td colspan="7" class="py-4 text-center text-slate-600">Awaiting data...</td></tr>';
     if(questionCountBadge) questionCountBadge.textContent = '0 QUESTIONS';
     if(questionSubjectFilters) questionSubjectFilters.replaceChildren();
     if(questionBuzzList) questionBuzzList.innerHTML = '<p class="text-xs font-mono text-slate-500">Awaiting data...</p>';
@@ -194,7 +196,7 @@ function ensureTeamSubject(team, subject) {
     if (!stats) return null;
     if (!stats.subjects) stats.subjects = {};
     if (!stats.subjects[subject]) {
-        stats.subjects[subject] = { tossupPoints: 0, bonusPoints: 0, bonusHeard: 0, heard: new Set() };
+        stats.subjects[subject] = { tossupPoints: 0, bonusPoints: 0, bonusHeard: 0, correct: 0, negs: 0, heard: new Set() };
     }
     return stats.subjects[subject];
 }
@@ -211,7 +213,7 @@ function processCSVData(csvText, fileName) {
     const fileQuestionMeta = new Map();
     const fileQuestionStatus = new Map();
     const fileQuestionBuzzes = new Map();
-    const teamQuestionPoints = new Map();
+    const teamQuestionStats = new Map();
     const teamBonusStats = new Map();
 
     rows.slice(1).forEach((values) => {
@@ -274,9 +276,13 @@ function processCSVData(csvText, fileName) {
             if (isCorrect) globalTeamStats[team].correct += 1;
             if (points === -4) { globalTeamStats[team].negs += 1; globalTeamStats[team].interrupts += 1; }
             if (isQuestionEvent) {
-                if (!teamQuestionPoints.has(team)) teamQuestionPoints.set(team, new Map());
-                const byQuestion = teamQuestionPoints.get(team);
-                byQuestion.set(qNum, (byQuestion.get(qNum) || 0) + points);
+                if (!teamQuestionStats.has(team)) teamQuestionStats.set(team, new Map());
+                const byQuestion = teamQuestionStats.get(team);
+                const entry = byQuestion.get(qNum) || { points: 0, correct: 0, negs: 0 };
+                entry.points += points;
+                if (isCorrect) entry.correct += 1;
+                if (points === -4) entry.negs += 1;
+                byQuestion.set(qNum, entry);
                 if (player) {
                     fileQuestionBuzzes.get(qNum).push({
                         team, player, correct: isCorrect, points, buzzpoint, buzzTime, eventType,
@@ -373,13 +379,17 @@ function processCSVData(csvText, fileName) {
             const bucket = ensureTeamSubject(team, meta.subject);
             if (bucket) bucket.heard.add(`${fileName}:bossup:${qNum}`);
         }
-        const pointsByQuestion = teamQuestionPoints.get(team);
-        if (pointsByQuestion) {
-            for (const [qNum, points] of pointsByQuestion) {
+        const questionStats = teamQuestionStats.get(team);
+        if (questionStats) {
+            for (const [qNum, entry] of questionStats) {
                 const meta = fileQuestionMeta.get(qNum);
                 if (!meta) continue;
                 const bucket = ensureTeamSubject(team, meta.subject);
-                if (bucket) bucket.tossupPoints += points;
+                if (bucket) {
+                    bucket.tossupPoints += entry.points;
+                    bucket.correct += entry.correct;
+                    bucket.negs += entry.negs;
+                }
             }
         }
         const bonusByQuestion = teamBonusStats.get(team);
@@ -484,17 +494,109 @@ function renderAnalyticsTables() {
     renderQuestionBuzzpoints();
 }
 
+function subjectBonusConversion(points, heard) {
+    return heard > 0 ? (points / (heard * ANALYTICS_BONUS_POINT_VALUE)) * 100 : null;
+}
+
+function subjectConversionLabel(value) {
+    return value === null ? '\u2014' : `${value.toFixed(1)}%`;
+}
+
+function createSubjectStatCell(bucket, teamLabel, subject, heard) {
+    const cell = document.createElement('td');
+    cell.className = 'py-2 px-2 text-center font-mono align-top';
+    if (!bucket || !heard) {
+        cell.textContent = '\u2014';
+        cell.style.color = '#475569';
+        cell.title = `${teamLabel} \u00b7 ${subject}: no questions heard`;
+        return cell;
+    }
+    const ppth = bucket.tossupPoints / heard;
+    const main = document.createElement('span');
+    main.className = 'analytics-subject-ppth block font-bold';
+    main.textContent = ppth.toFixed(2);
+    main.style.color = ppth < 0 ? '#ff0055' : (ppth >= 2 ? analyticsSubjectColor(subject) : '#cbd5e1');
+    const conversion = subjectBonusConversion(bucket.bonusPoints, bucket.bonusHeard);
+    const detail = document.createElement('span');
+    detail.className = 'analytics-subject-detail block text-[10px] leading-tight text-slate-400';
+    detail.textContent = `${bucket.correct}C \u00b7 ${bucket.negs}N \u00b7 B ${conversion === null ? '\u2014' : `${conversion.toFixed(0)}%`}`;
+    cell.append(main, detail);
+    const bonusText = bucket.bonusHeard
+        ? `${bucket.bonusPoints} bonus pts / ${bucket.bonusHeard} heard (${(bucket.bonusPoints / bucket.bonusHeard).toFixed(2)} PPB, ${conversion.toFixed(1)}% conversion)`
+        : 'no bonuses heard';
+    const negLabel = bucket.negs === 1 ? 'neg' : 'negs';
+    cell.title = `${teamLabel} \u00b7 ${subject}: ${bucket.tossupPoints} tossup pts / ${heard} heard \u00b7 ${bucket.correct} correct, ${bucket.negs} ${negLabel} \u00b7 ${bonusText}`;
+    return cell;
+}
+
+// The subject table's summary comes from its own buckets, so its columns always add up
+// even when a malformed tossup row cannot be placed in a subject.
+function sumSubjectBuckets(data, subjects) {
+    let tossupPoints = 0;
+    let correct = 0;
+    let negs = 0;
+    let bonusPoints = 0;
+    let bonusHeard = 0;
+    for (const subject of subjects) {
+        const bucket = data.subjects && data.subjects[subject];
+        if (!bucket) continue;
+        tossupPoints += bucket.tossupPoints;
+        correct += bucket.correct;
+        negs += bucket.negs;
+        bonusPoints += bucket.bonusPoints;
+        bonusHeard += bucket.bonusHeard;
+    }
+    return { tossupPoints, correct, negs, bonusPoints, bonusHeard };
+}
+
+function buildSubjectTotals(sortedTeams, subjects) {
+    const totals = { heard: 0, tossupPoints: 0, correct: 0, negs: 0, bonusPoints: 0, bonusHeard: 0, subjects: {} };
+    for (const [, data] of sortedTeams) {
+        totals.heard += data.heard.size;
+        for (const subject of subjects) {
+            const bucket = data.subjects && data.subjects[subject];
+            if (!bucket) continue;
+            if (!totals.subjects[subject]) {
+                totals.subjects[subject] = { heard: 0, tossupPoints: 0, correct: 0, negs: 0, bonusPoints: 0, bonusHeard: 0 };
+            }
+            const target = totals.subjects[subject];
+            target.heard += bucket.heard.size;
+            target.tossupPoints += bucket.tossupPoints;
+            target.correct += bucket.correct;
+            target.negs += bucket.negs;
+            target.bonusPoints += bucket.bonusPoints;
+            target.bonusHeard += bucket.bonusHeard;
+        }
+    }
+    for (const subject of subjects) {
+        const bucket = totals.subjects[subject];
+        if (!bucket) continue;
+        totals.tossupPoints += bucket.tossupPoints;
+        totals.correct += bucket.correct;
+        totals.negs += bucket.negs;
+        totals.bonusPoints += bucket.bonusPoints;
+        totals.bonusHeard += bucket.bonusHeard;
+    }
+    return totals;
+}
+
 function renderSubjectStats() {
     if (!subjectStatsHead || !subjectStatsBody) return;
     const subjects = [...globalSubjects].sort(compareAnalyticsSubjects);
     subjectStatsHead.replaceChildren();
-    for (const [label, className] of [
-        ['TEAM', 'py-2 px-3'], ['HEARD', 'py-2 px-3'], ['TU PTS', 'py-2 px-3'],
-        ['PPTUH', 'py-2 px-3 text-neonGreen'],
+    for (const [label, className, title] of [
+        ['TEAM', 'py-2 px-3', ''],
+        ['HEARD', 'py-2 px-3', 'Tossups heard, including bossups'],
+        ['TU PTS', 'py-2 px-3', 'Tossup points, including negs'],
+        ['PPTUH', 'py-2 px-3 text-neonGreen', 'Points per tossup heard'],
+        ['TU CORR', 'py-2 px-3 text-teamA', 'Correct tossup answers'],
+        ['NEGS', 'py-2 px-3 text-red-400', 'Tossups answered for -4'],
+        ['BONUS %', 'py-2 px-3 text-purple-300', `Bonus conversion: bonus points / (${ANALYTICS_BONUS_POINT_VALUE} x bonuses heard)`],
     ]) {
         const th = document.createElement('th');
         th.className = className;
         th.textContent = label;
+        if (title) th.title = title;
         subjectStatsHead.appendChild(th);
     }
     subjects.forEach((subject) => {
@@ -511,7 +613,7 @@ function renderSubjectStats() {
     if (!sortedTeams.length) {
         const empty = document.createElement('tr');
         const cell = document.createElement('td');
-        cell.colSpan = 4 + subjects.length;
+        cell.colSpan = 7 + subjects.length;
         cell.className = 'py-4 text-center text-slate-600';
         cell.textContent = 'Awaiting data...';
         empty.appendChild(cell);
@@ -521,10 +623,14 @@ function renderSubjectStats() {
 
     sortedTeams.forEach(([team, data]) => {
         const tr = document.createElement('tr');
-        const overallPpth = data.heard.size > 0 ? (data.tossup_points / data.heard.size).toFixed(2) : '\u2014';
+        const subjectSummary = sumSubjectBuckets(data, subjects);
+        const overallPpth = data.heard.size > 0 ? (subjectSummary.tossupPoints / data.heard.size).toFixed(2) : '\u2014';
+        const overallConversion = subjectBonusConversion(subjectSummary.bonusPoints, subjectSummary.bonusHeard);
         for (const [value, className] of [
             [team, 'py-2 px-3 font-bold'], [data.heard.size, 'py-2 px-3'],
-            [data.tossup_points, 'py-2 px-3'], [overallPpth, 'py-2 px-3 text-teamA font-bold'],
+            [subjectSummary.tossupPoints, 'py-2 px-3'], [overallPpth, 'py-2 px-3 text-teamA font-bold'],
+            [subjectSummary.correct, 'py-2 px-3'], [subjectSummary.negs, 'py-2 px-3 text-red-400'],
+            [subjectConversionLabel(overallConversion), `py-2 px-3 ${overallConversion === null ? 'text-slate-600' : 'text-purple-300 font-bold'}`],
         ]) {
             const cell = document.createElement('td');
             cell.className = className;
@@ -533,25 +639,34 @@ function renderSubjectStats() {
         }
         subjects.forEach((subject) => {
             const bucket = data.subjects && data.subjects[subject];
-            const heard = bucket ? bucket.heard.size : 0;
-            const cell = document.createElement('td');
-            cell.className = 'py-2 px-2 text-center font-mono';
-            if (!bucket || !heard) {
-                cell.textContent = '\u2014';
-                cell.style.color = '#475569';
-            } else {
-                const ppth = bucket.tossupPoints / heard;
-                cell.textContent = ppth.toFixed(2);
-                cell.style.color = ppth < 0 ? '#ff0055' : (ppth >= 2 ? analyticsSubjectColor(subject) : '#cbd5e1');
-                const bonus = bucket.bonusHeard
-                    ? ` \u00b7 ${bucket.bonusPoints} bonus pts (${(bucket.bonusPoints / bucket.bonusHeard).toFixed(2)} PPB)`
-                    : '';
-                cell.title = `${team} \u00b7 ${subject}: ${bucket.tossupPoints} tossup pts / ${heard} heard${bonus}`;
-            }
-            tr.appendChild(cell);
+            tr.appendChild(createSubjectStatCell(bucket, team, subject, bucket ? bucket.heard.size : 0));
         });
         subjectStatsBody.appendChild(tr);
     });
+
+    const totals = buildSubjectTotals(sortedTeams, subjects);
+
+    const totalRow = document.createElement('tr');
+    totalRow.className = 'border-t-2 border-neonAmber/50 bg-black/40 font-bold';
+    const totalPpth = totals.heard > 0 ? (totals.tossupPoints / totals.heard).toFixed(2) : '\u2014';
+    const totalConversion = subjectBonusConversion(totals.bonusPoints, totals.bonusHeard);
+    for (const [value, className] of [
+        ['ALL TEAMS', 'py-2 px-3 font-black text-neonAmber'],
+        [totals.heard, 'py-2 px-3'], [totals.tossupPoints, 'py-2 px-3'],
+        [totalPpth, 'py-2 px-3 text-teamA'], [totals.correct, 'py-2 px-3'],
+        [totals.negs, 'py-2 px-3 text-red-400'],
+        [subjectConversionLabel(totalConversion), `py-2 px-3 ${totalConversion === null ? 'text-slate-600' : 'text-purple-300'}`],
+    ]) {
+        const cell = document.createElement('td');
+        cell.className = className;
+        cell.textContent = String(value);
+        totalRow.appendChild(cell);
+    }
+    subjects.forEach((subject) => {
+        const bucket = totals.subjects[subject];
+        totalRow.appendChild(createSubjectStatCell(bucket, 'ALL TEAMS', subject, bucket ? bucket.heard : 0));
+    });
+    subjectStatsBody.appendChild(totalRow);
 }
 
 function renderQuestionSubjectFilters(subjects) {
