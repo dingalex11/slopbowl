@@ -80,7 +80,7 @@ function resetAnalytics() {
     openQuestionKeys = new Set();
     gamesProcessed.clear();
     if(teamStatsBody) teamStatsBody.innerHTML = '<tr><td colspan="8" class="py-4 text-center text-slate-600">Awaiting data...</td></tr>';
-    if(playerStatsBody) playerStatsBody.innerHTML = '<tr><td colspan="7" class="py-4 text-center text-slate-600">Awaiting data...</td></tr>';
+    if(playerStatsBody) playerStatsBody.innerHTML = '<tr><td colspan="11" class="py-4 text-center text-slate-600">Awaiting data...</td></tr>';
     if(subjectStatsHead) subjectStatsHead.innerHTML = '<th class="py-2 px-3">TEAM</th><th class="py-2 px-3">HEARD</th><th class="py-2 px-3">TU PTS</th><th class="py-2 px-3 text-neonGreen">PPTUH</th><th class="py-2 px-3 text-teamA">TU CORR</th><th class="py-2 px-3 text-red-400">NEGS</th><th class="py-2 px-3 text-purple-300">BONUS %</th>';
     if(subjectStatsBody) subjectStatsBody.innerHTML = '<tr><td colspan="7" class="py-4 text-center text-slate-600">Awaiting data...</td></tr>';
     if(questionCountBadge) questionCountBadge.textContent = '0 QUESTIONS';
@@ -264,6 +264,8 @@ function processCSVData(csvText, fileName) {
         const isCorrect = row['Correct'] === 'True';
         const buzzTime = parseFloat(row['Buzz_Time']) || 0.0;
         const buzzpoint = row['Buzzpoint'] || "";
+        const buzzCharValue = parseInt(row['BuzzCharIndex'], 10);
+        const buzzChar = Number.isFinite(buzzCharValue) && buzzCharValue >= 0 ? buzzCharValue : null;
 
         if (!globalTeamStats[team]) {
             globalTeamStats[team] = { games: new Set(), heard: new Set(), subjects: {}, total_points: 0, tossup_points: 0, bonus_points: 0, bonus_heard: 0, correct: 0, negs: 0, interrupts: 0 };
@@ -285,7 +287,7 @@ function processCSVData(csvText, fileName) {
                 byQuestion.set(qNum, entry);
                 if (player) {
                     fileQuestionBuzzes.get(qNum).push({
-                        team, player, correct: isCorrect, points, buzzpoint, buzzTime, eventType,
+                        team, player, correct: isCorrect, points, buzzpoint, buzzTime, eventType, charIndex: buzzChar,
                     });
                 }
             }
@@ -294,7 +296,7 @@ function processCSVData(csvText, fileName) {
             // it neutral so the card does not claim the tossup had no buzz.
             if (isQuestionEvent && player) {
                 fileQuestionBuzzes.get(qNum).push({
-                    team, player, correct: null, unjudged: true, points: 0, buzzpoint, buzzTime, eventType,
+                    team, player, correct: null, unjudged: true, points: 0, buzzpoint, buzzTime, eventType, charIndex: buzzChar,
                 });
             }
         } else if (eventType === 'BONUS') {
@@ -313,7 +315,11 @@ function processCSVData(csvText, fileName) {
         if (player && (eventType === 'TOSSUP' || eventType === 'TOSSUP_REBOUND' || eventType === 'BOSSUP')) {
             const pKey = `${team} - ${player}`;
             if (!globalPlayerStats[pKey]) {
-                globalPlayerStats[pKey] = { team: team, games: new Set(), buzzes: 0, points: 0, correct: 0, negs: 0, int_attempts: 0, int_correct: 0, total_speed: 0.0 };
+                globalPlayerStats[pKey] = {
+                    team: team, games: new Set(), buzzes: 0, points: 0, correct: 0, negs: 0, incorrect: 0,
+                    int_attempts: 0, int_correct: 0, total_speed: 0.0,
+                    char_sum: 0, char_count: 0, subjects: {},
+                };
             }
             
             let p = globalPlayerStats[pKey];
@@ -325,7 +331,37 @@ function processCSVData(csvText, fileName) {
             const isInterrupt = (buzzpoint.toLowerCase() !== "full read" && buzzpoint !== "") || points === -4;
             
             if (isCorrect) p.correct += 1;
-            if (points === -4) p.negs += 1;
+            else if (points === -4) p.negs += 1;
+            else p.incorrect += 1;
+
+            // Position: the exact character mark from a new CSV, or the word's first
+            // occurrence in an old one. A bossup mark belongs to the bonus text, so it
+            // shows on the card but does not join the tossup-only AVG POS.
+            const isTossupBuzz = eventType === 'TOSSUP' || eventType === 'TOSSUP_REBOUND';
+            const questionText = String(row['QuestionText'] || '');
+            let position = buzzChar;
+            if (position !== null && (position < 0 || position >= questionText.length)) position = null;
+            if (position === null && buzzpoint && !/^full read$/i.test(buzzpoint)) {
+                const found = questionText.toLowerCase().indexOf(buzzpoint.toLowerCase());
+                if (found >= 0) position = found;
+            }
+            if (isTossupBuzz && position !== null) {
+                p.char_sum += position;
+                p.char_count += 1;
+            }
+
+            const subject = analyticsSubjectFor(row['Category'] || (fileQuestionMeta.get(qNum) || {}).category || '');
+            const subjectStats = p.subjects[subject] || (p.subjects[subject] = {
+                buzzes: 0, correct: 0, negs: 0, incorrect: 0, char_sum: 0, char_count: 0,
+            });
+            subjectStats.buzzes += 1;
+            if (isCorrect) subjectStats.correct += 1;
+            else if (points === -4) subjectStats.negs += 1;
+            else subjectStats.incorrect += 1;
+            if (isTossupBuzz && position !== null) {
+                subjectStats.char_sum += position;
+                subjectStats.char_count += 1;
+            }
 
             if (isInterrupt) {
                 p.int_attempts += 1;
@@ -451,7 +487,7 @@ function renderAnalyticsTables() {
     if (!sortedPlayers.length && playerStatsBody) {
         const empty = document.createElement('tr');
         const cell = document.createElement('td');
-        cell.colSpan = 7;
+        cell.colSpan = 11;
         cell.className = 'py-4 text-center text-slate-600';
         cell.textContent = 'Awaiting data...';
         empty.appendChild(cell);
@@ -465,20 +501,41 @@ function renderAnalyticsTables() {
         const intRate = p.buzzes > 0 ? ((p.int_attempts / p.buzzes) * 100).toFixed(1) : "0.0";
         const intAcc = p.int_attempts > 0 ? ((p.int_correct / p.int_attempts) * 100).toFixed(1) : "0.0";
         const avgSpd = p.buzzes > 0 && p.total_speed > 0 ? (p.total_speed / p.buzzes).toFixed(3) : "N/A";
+        const avgPos = p.char_count > 0 ? `@${Math.round(p.char_sum / p.char_count)}` : "\u2014";
 
         const tr = document.createElement('tr');
         const identityCell = document.createElement('td');
-        identityCell.className = 'py-2 px-3 font-bold';
+        identityCell.className = 'py-2 px-3 font-bold align-top';
         const playerName = document.createElement('span');
         playerName.className = 'block';
         playerName.textContent = pKey.split('-').slice(1).join('-').trim();
         const teamName = document.createElement('span');
-        teamName.className = 'text-[9px] text-slate-500';
+        teamName.className = 'text-[9px] text-slate-500 block';
         teamName.textContent = p.team;
         identityCell.append(playerName, teamName);
+        // Per-subject line: C = correct, N = negs, I = other incorrect, @ = average
+        // character position of that player's buzzes in the subject. A chip per subject
+        // keeps the line readable instead of running every subject into one string.
+        const subjectKeys = Object.keys(p.subjects || {}).sort(compareAnalyticsSubjects);
+        if (subjectKeys.length) {
+            const detail = document.createElement('span');
+            detail.className = 'flex flex-wrap gap-1 mt-1 max-w-[320px] whitespace-normal';
+            subjectKeys.forEach((subject) => {
+                const bucket = p.subjects[subject];
+                const avg = bucket.char_count ? ` @${Math.round(bucket.char_sum / bucket.char_count)}` : '';
+                const chip = document.createElement('span');
+                chip.className = 'px-1 py-0.5 rounded bg-black/60 border border-borderDark text-slate-400 font-normal text-[9px] leading-tight';
+                chip.textContent = `${analyticsSubjectShort(subject)} ${bucket.correct}C\u00b7${bucket.negs}N\u00b7${bucket.incorrect}I${avg}`;
+                chip.title = `${subject}: ${bucket.correct} correct, ${bucket.negs} negs, ${bucket.incorrect} incorrect${bucket.char_count ? `, average tossup position @${Math.round(bucket.char_sum / bucket.char_count)}` : ''}`;
+                detail.appendChild(chip);
+            });
+            identityCell.appendChild(detail);
+        }
         tr.append(identityCell);
         for (const [value, className] of [
             [p.points, 'py-2 px-3'], [ppg, 'py-2 px-3'], [ppa, 'py-2 px-3 text-amber-300 font-bold'],
+            [p.correct, 'py-2 px-3 text-teamA'], [p.negs, 'py-2 px-3 text-red-400'],
+            [p.incorrect, 'py-2 px-3 text-neonPink'], [avgPos, 'py-2 px-3 text-cyan-400'],
             [`${intAcc}%`, `py-2 px-3 ${intAcc > 50 ? 'text-teamA' : 'text-slate-400'}`],
             [`${intRate}%`, 'py-2 px-3 text-red-400'], [avgSpd, 'py-2 px-3 text-cyan-400']
         ]) {
@@ -731,138 +788,236 @@ function questionChip(text, className, color) {
     return chip;
 }
 
-function appendBuzzHighlightedText(target, text, buzzes) {
-    // Highlight the word or phrase each player buzzed on, like the Buzzboard. The text
-    // comes from the CSV, so every piece is added as a text node, never as HTML.
-    const hits = [];
-    const seen = new Set();
-    for (const buzz of buzzes) {
-        const phrase = String(buzz.buzzpoint || '').trim();
-        if (!phrase || /^full read$/i.test(phrase)) continue;
-        const needle = phrase.toLowerCase();
-        if (seen.has(needle)) continue;
-        const start = text.toLowerCase().indexOf(needle);
-        if (start === -1) continue;
-        seen.add(needle);
-        hits.push({ start, end: start + phrase.length, buzz });
+function analyticsBuzzWords(text) {
+    if (typeof buzzTokenizeWords === 'function') return buzzTokenizeWords(text);
+    const re = /[A-Za-z0-9]+(?:[.'\u2019][A-Za-z0-9]+)*/g;
+    const source = String(text || '');
+    const words = [];
+    let match;
+    while ((match = re.exec(source)) !== null) {
+        words.push({ word: match[0], start: match.index, end: match.index + match[0].length });
     }
-    hits.sort((a, b) => a.start - b.start);
+    return words;
+}
+
+// The mark is a character offset. An older CSV has none, so its word is searched; a new
+// CSV keeps the exact occurrence even when the same word appears more than once.
+function analyticsBuzzPosition(text, buzz) {
+    const source = String(text || '');
+    if (!source) return null;
+    if (Number.isFinite(buzz.charIndex) && buzz.charIndex >= 0) {
+        // A mark past the end is corrupt; dropping it is better than clamping it
+        // to the last word, which would invent a position.
+        const position = Math.trunc(buzz.charIndex);
+        return position < source.length ? position : null;
+    }
+    const phrase = String(buzz.buzzpoint || '').trim();
+    if (!phrase || /^full read$/i.test(phrase)) return null;
+    const start = source.toLowerCase().indexOf(phrase.toLowerCase());
+    return start === -1 ? null : start;
+}
+
+function analyticsBuzzVerdict(buzz) {
+    if (buzz.unjudged) return 'unjudged';
+    return buzz.correct ? 'correct' : 'incorrect';
+}
+
+function appendBuzzHighlightedText(target, text, buzzes, options) {
+    // Highlight the exact mark each player buzzed on, like the Buzzboard. A repeated word
+    // keeps its own occurrence because the mark is a character position, not a text
+    // search. The text comes from the CSV, so every piece is a text node, never HTML.
+    const opts = options || {};
+    const words = analyticsBuzzWords(text);
+    const groups = new Map();
+    for (const buzz of buzzes) {
+        if (opts.types && !opts.types.has(buzz.eventType)) continue;
+        if (opts.skipTypes && opts.skipTypes.has(buzz.eventType)) continue;
+        const position = analyticsBuzzPosition(text, buzz);
+        if (position === null) continue;
+        const index = typeof buzzWordIndexAt === 'function' ? buzzWordIndexAt(words, position) : 0;
+        const word = words[index];
+        if (!word) continue;
+        let group = groups.get(word.start);
+        if (!group) {
+            group = { start: word.start, end: word.end, hits: [] };
+            groups.set(word.start, group);
+        }
+        group.hits.push({ buzz, position });
+    }
+    const hits = [...groups.values()].sort((a, b) => a.start - b.start);
     let cursor = 0;
     for (const hit of hits) {
         if (hit.start < cursor) continue;
         target.appendChild(document.createTextNode(text.slice(cursor, hit.start)));
         const mark = document.createElement('mark');
         mark.className = 'analytics-buzz-word rounded-sm px-0.5';
-        const color = hit.buzz.unjudged ? '#fbbf24' : (hit.buzz.correct ? '#00ff66' : '#ff0055');
+        const anyCorrect = hit.hits.some((item) => item.buzz.correct);
+        const allUnjudged = hit.hits.every((item) => item.buzz.unjudged);
+        const color = allUnjudged ? '#fbbf24' : (anyCorrect ? '#00ff66' : '#ff0055');
         mark.style.background = `${color}26`;
         mark.style.borderBottom = `2px solid ${color}`;
         mark.style.color = '#f8fafc';
         mark.textContent = text.slice(hit.start, hit.end);
-        const verdict = hit.buzz.unjudged ? 'unjudged' : (hit.buzz.correct ? 'correct' : 'incorrect');
-        mark.title = `${hit.buzz.player || 'Buzz'} (${hit.buzz.team || 'Unknown team'}) buzzed on this word \u2014 ${verdict}`;
+        mark.title = hit.hits
+            .map(({ buzz, position }) => `${buzz.player || 'Buzz'} (${buzz.team || 'Unknown team'}) buzzed on this word \u2014 ${analyticsBuzzVerdict(buzz)} @${position}`)
+            .join('\n');
         target.appendChild(mark);
         cursor = hit.end;
     }
     target.appendChild(document.createTextNode(text.slice(cursor)));
 }
 
+function questionBuzzTelemetry(question) {
+    const buzzes = question.buzzes;
+    const correct = buzzes.filter((buzz) => buzz.correct).length;
+    const negs = buzzes.filter((buzz) => !buzz.unjudged && !buzz.correct && buzz.points === -4).length;
+    const incorrect = buzzes.filter((buzz) => !buzz.unjudged && !buzz.correct && buzz.points !== -4).length;
+    const fullRead = buzzes.filter((buzz) => /^full read$/i.test(String(buzz.buzzpoint || '').trim())).length;
+    const positions = [];
+    const depths = [];
+    for (const buzz of buzzes) {
+        if (buzz.eventType === 'BOSSUP') continue;
+        if (/^full read$/i.test(String(buzz.buzzpoint || '').trim())) continue;
+        const position = analyticsBuzzPosition(question.text, buzz);
+        if (position === null) continue;
+        positions.push(position);
+        if (question.text.length) depths.push((position / question.text.length) * 100);
+    }
+    const average = (values) => values.length
+        ? values.reduce((sum, value) => sum + value, 0) / values.length
+        : null;
+    return {
+        attempts: buzzes.length,
+        correct,
+        negs,
+        incorrect,
+        fullRead,
+        conversion: buzzes.length ? `${Math.round((correct / buzzes.length) * 100)}%` : '\u2014',
+        accuracy: buzzes.length ? `${Math.round((correct / buzzes.length) * 100)}%` : '\u2014',
+        avgPosition: positions.length ? `@${Math.round(average(positions))}` : '\u2014',
+        avgDepth: depths.length ? `@${Math.round(average(depths))}%` : '\u2014',
+    };
+}
+
 function buildQuestionBuzzCard(question) {
-    const card = document.createElement('div');
+    const card = document.createElement('article');
     card.className = 'question-buzz-card bg-panel border border-borderDark rounded-xl overflow-hidden';
     card.dataset.q = question.qNum;
     card.dataset.file = question.fileName;
     const accent = analyticsSubjectColor(question.subject);
+    card.style.borderColor = `${accent}55`;
     card.style.borderLeft = `3px solid ${accent}`;
+    const telemetry = questionBuzzTelemetry(question);
+    const open = openQuestionKeys.has(question.key);
 
+    // Header: one telemetry strip, as on the Buzzboard card. The whole strip opens the card.
     const head = document.createElement('button');
     head.type = 'button';
-    head.className = 'w-full text-left px-3 py-2.5 flex flex-wrap items-center gap-x-3 gap-y-1.5 hover:bg-panelHover transition';
-    head.appendChild(questionChip(`Q${question.qNum}`, 'text-neonAmber font-mono font-bold text-xs'));
-    const fileChip = questionChip(question.fileName, 'px-1.5 py-0.5 rounded bg-black border border-borderDark text-slate-400 font-mono text-[9px] max-w-[190px] truncate');
+    head.className = 'w-full text-left px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-3 hover:bg-panelHover transition select-none';
+    card.appendChild(head);
+
+    const chips = document.createElement('div');
+    chips.className = 'flex flex-wrap items-center gap-2';
+    head.appendChild(chips);
+    chips.appendChild(questionChip(`Q${question.qNum}`, 'text-neonAmber font-mono font-bold text-xs'));
+    const fileChip = questionChip(question.fileName, 'px-2 py-0.5 rounded bg-black border border-borderDark text-slate-400 font-mono text-[9px] max-w-[190px] truncate');
     fileChip.title = question.fileName;
-    head.appendChild(fileChip);
+    chips.appendChild(fileChip);
     const subjectChip = questionChip(
-        question.category || question.subject,
+        question.category || question.subject || 'General',
         'px-2 py-0.5 rounded bg-black border font-mono text-[10px] font-bold uppercase',
         accent,
     );
     subjectChip.style.borderColor = `${accent}88`;
     subjectChip.style.background = `${accent}14`;
     subjectChip.title = `Subject: ${question.subject}`;
-    head.appendChild(subjectChip);
-    head.appendChild(questionChip(
+    chips.appendChild(subjectChip);
+    chips.appendChild(questionChip(
         question.type ? `Tossup \u00b7 ${question.type}` : 'Tossup',
         'px-2 py-0.5 rounded bg-black border border-borderDark text-slate-300 font-mono text-[10px] uppercase',
     ));
     if (question.status) {
-        head.appendChild(questionChip(
+        chips.appendChild(questionChip(
             question.status === 'dead' ? 'DEAD' : 'CHALLENGE',
             'px-2 py-0.5 rounded bg-black border border-neonPink/60 text-neonPink font-mono text-[10px] font-black uppercase',
         ));
     }
-    const correct = question.buzzes.filter((buzz) => buzz.correct).length;
-    head.appendChild(questionChip(
-        `${question.heard} heard \u00b7 ${question.buzzes.length} buzz${question.buzzes.length === 1 ? '' : 'es'} \u00b7 ${correct} correct`,
-        'ml-auto text-[10px] font-mono text-slate-500 uppercase whitespace-nowrap',
-    ));
-    const snippet = document.createElement('span');
-    snippet.className = 'basis-full min-w-0 truncate text-[11px] font-mono text-slate-400';
-    snippet.textContent = question.text || 'No question text in this CSV \u2014 re-export the match to include it.';
-    head.appendChild(snippet);
-    const arrow = questionChip('\u25be', 'text-slate-500 transition-transform duration-200');
-    head.appendChild(arrow);
-    card.appendChild(head);
 
-    const open = openQuestionKeys.has(question.key);
-    if (open) {
-        arrow.style.transform = 'rotate(180deg)';
-        // The open body shows the full text; the header preview would repeat it.
-        snippet.classList.add('hidden');
+    const summary = document.createElement('div');
+    summary.className = 'flex flex-wrap items-center gap-3 text-[10px] font-mono';
+    head.appendChild(summary);
+    for (const [label, value, tone] of [
+        ['heard', question.heard, 'text-slate-200'],
+        ['buzz', telemetry.attempts, 'text-slate-200'],
+        ['conv', telemetry.conversion, 'text-neonCyan'],
+        ['acc', telemetry.accuracy, 'text-neonGreen'],
+    ]) {
+        const item = document.createElement('div');
+        item.className = 'flex items-center gap-1';
+        item.appendChild(questionChip(`${label}:`, 'text-slate-500 uppercase'));
+        item.appendChild(questionChip(String(value), `font-bold ${tone}`));
+        summary.appendChild(item);
     }
+    const arrow = questionChip('\u25be', 'text-slate-500 transition-transform duration-200');
+    if (open) arrow.style.transform = 'rotate(180deg)';
+    summary.appendChild(arrow);
+
     const body = document.createElement('div');
-    body.className = `border-t border-borderDark p-3 space-y-3 bg-black/40 ${open ? '' : 'hidden'}`;
+    body.className = `border-t border-borderDark p-4 space-y-3 bg-black/40 ${open ? '' : 'hidden'}`;
     card.appendChild(body);
 
-    const prose = document.createElement('p');
-    prose.className = 'text-[13px] leading-relaxed text-slate-200 whitespace-pre-wrap';
+    // Stats ribbon: the same readout the Buzzboard card opens with.
+    const ribbon = document.createElement('div');
+    ribbon.className = 'border border-borderDark rounded-lg bg-black px-3 py-2';
+    const grid = document.createElement('div');
+    grid.className = 'grid grid-cols-3 sm:grid-cols-5 lg:grid-cols-9 gap-2 text-center font-mono';
+    ribbon.appendChild(grid);
+    for (const [label, value] of [
+        ['HEARD', question.heard],
+        ['BUZZES', telemetry.attempts],
+        ['CORRECT', telemetry.correct],
+        ['INCORRECT', telemetry.incorrect],
+        ['NEGS', telemetry.negs],
+        ['CONVERSION', telemetry.conversion],
+        ['ACCURACY', telemetry.accuracy],
+        ['AVG POS', telemetry.avgPosition],
+        ['AVG BUZZ', telemetry.avgDepth],
+    ]) {
+        const cell = document.createElement('div');
+        cell.className = 'flex flex-col items-center';
+        const labelEl = document.createElement('span');
+        labelEl.className = 'text-[9px] font-mono text-slate-500 uppercase tracking-widest border-b border-dotted border-slate-700 pb-0.5';
+        labelEl.textContent = label;
+        const valueEl = document.createElement('span');
+        valueEl.className = 'text-xs font-bold text-slate-100 mt-1';
+        valueEl.textContent = String(value);
+        cell.append(labelEl, valueEl);
+        grid.appendChild(cell);
+    }
+    body.appendChild(ribbon);
+
+    const prose = document.createElement('div');
+    prose.className = 'text-[15px] leading-relaxed text-slate-300 font-sans pt-1 select-text whitespace-pre-wrap';
     if (question.text) {
-        appendBuzzHighlightedText(prose, question.text, question.buzzes);
+        appendBuzzHighlightedText(prose, question.text, question.buzzes, { skipTypes: new Set(['BOSSUP']) });
     } else {
-        prose.textContent = 'This export did not carry the question text. Re-export the match to include it.';
+        prose.appendChild(questionChip('This export did not carry the question text. Re-export the match to include it.', 'text-slate-500'));
     }
     body.appendChild(prose);
 
-    const answerRow = document.createElement('div');
-    answerRow.className = 'flex flex-wrap items-center gap-2';
-    const answerBtn = document.createElement('button');
-    answerBtn.type = 'button';
-    answerBtn.className = 'px-2 py-1 rounded bg-black border border-borderDark text-[10px] font-mono font-bold uppercase text-slate-300 hover:border-neonGreen hover:text-neonGreen transition';
-    answerBtn.textContent = 'Show answer';
-    answerRow.appendChild(answerBtn);
-    const answerBox = document.createElement('div');
-    answerBox.className = 'bg-black border border-borderDark rounded-lg p-2.5 text-xs font-mono text-slate-200 space-y-1 hidden';
-    const answerLine = document.createElement('p');
-    answerLine.appendChild(questionChip('Answer: ', 'font-bold text-neonGreen'));
-    answerLine.appendChild(questionChip(question.answer || '\u2014', ''));
-    answerBox.appendChild(answerLine);
-    if (question.bonusText || question.bonusAnswer) {
-        const bonusLine = document.createElement('p');
-        bonusLine.className = 'text-slate-300';
-        bonusLine.appendChild(questionChip('Bonus: ', 'font-bold text-neonCyan'));
-        bonusLine.appendChild(questionChip(question.bonusText || '\u2014', ''));
-        answerBox.appendChild(bonusLine);
-        const bonusAnswerLine = document.createElement('p');
-        bonusAnswerLine.appendChild(questionChip('Bonus answer: ', 'font-bold text-neonCyan'));
-        bonusAnswerLine.appendChild(questionChip(question.bonusAnswer || '\u2014', ''));
-        answerBox.appendChild(bonusAnswerLine);
+    if (question.bonusText) {
+        const bonusHead = document.createElement('div');
+        bonusHead.className = 'flex flex-wrap items-center gap-2 pt-1';
+        bonusHead.appendChild(questionChip('BONUS', 'px-2 py-0.5 rounded bg-black border border-neonCyan/40 text-neonCyan font-mono text-[10px] font-black uppercase'));
+        bonusHead.appendChild(questionChip('A bossup guess is marked on this text.', 'text-slate-500 font-mono text-[10px]'));
+        body.appendChild(bonusHead);
+        const bonusProse = document.createElement('div');
+        bonusProse.className = 'text-[15px] leading-relaxed text-slate-300 font-sans select-text whitespace-pre-wrap';
+        appendBuzzHighlightedText(bonusProse, question.bonusText, question.buzzes, { types: new Set(['BOSSUP']) });
+        body.appendChild(bonusProse);
     }
-    answerBtn.addEventListener('click', () => {
-        const hidden = answerBox.classList.toggle('hidden');
-        answerBtn.textContent = hidden ? 'Show answer' : 'Hide answer';
-    });
-    body.appendChild(answerRow);
-    body.appendChild(answerBox);
 
+    // Attempts: the position is a character offset, so two equal words are distinct.
     if (!question.buzzes.length) {
         const none = document.createElement('p');
         none.className = 'text-[11px] font-mono text-slate-500';
@@ -878,10 +1033,14 @@ function buildQuestionBuzzCard(question) {
         const thead = document.createElement('thead');
         const headRow = document.createElement('tr');
         headRow.className = 'border-b border-borderDark text-[9px] text-slate-500 uppercase';
-        for (const label of ['PLAYER', 'TEAM', 'BUZZPOINT', 'TIME', 'RESULT']) {
+        for (const [label, title] of [
+            ['PLAYER', ''], ['TEAM', ''], ['POS', 'Character position in the question text (0 = first character)'],
+            ['TIME', 'Seconds from the start of the read'], ['RESULT', ''],
+        ]) {
             const th = document.createElement('th');
             th.className = 'py-1.5 pr-4';
             th.textContent = label;
+            if (title) th.title = title;
             headRow.appendChild(th);
         }
         thead.appendChild(headRow);
@@ -889,6 +1048,9 @@ function buildQuestionBuzzCard(question) {
         const tbody = document.createElement('tbody');
         tbody.className = 'divide-y divide-borderDark text-slate-300';
         question.buzzes.forEach((buzz) => {
+            const sourceText = buzz.eventType === 'BOSSUP' && question.bonusText ? question.bonusText : question.text;
+            const position = analyticsBuzzPosition(sourceText, buzz);
+            const fullRead = /^full read$/i.test(String(buzz.buzzpoint || '').trim());
             const tr = document.createElement('tr');
             for (const value of [buzz.player, buzz.team]) {
                 const cell = document.createElement('td');
@@ -896,10 +1058,13 @@ function buildQuestionBuzzCard(question) {
                 cell.textContent = value || '\u2014';
                 tr.appendChild(cell);
             }
-            const pointCell = document.createElement('td');
-            pointCell.className = 'py-1.5 pr-4 text-slate-400';
-            pointCell.textContent = buzz.buzzpoint || '\u2014';
-            tr.appendChild(pointCell);
+            const positionCell = document.createElement('td');
+            positionCell.className = 'py-1.5 pr-4 text-slate-300';
+            positionCell.textContent = position === null ? (fullRead ? 'FULL' : '\u2014') : `@${position}`;
+            positionCell.title = position === null
+                ? 'No character position in this CSV'
+                : `Character ${position} in the ${buzz.eventType === 'BOSSUP' ? 'bonus' : 'question'} text`;
+            tr.appendChild(positionCell);
             const timeCell = document.createElement('td');
             timeCell.className = 'py-1.5 pr-4 text-cyan-400';
             timeCell.textContent = buzz.buzzTime > 0 ? `${buzz.buzzTime.toFixed(2)}s` : '\u2014';
@@ -919,12 +1084,50 @@ function buildQuestionBuzzCard(question) {
         table.appendChild(tbody);
         wrap.appendChild(table);
         body.appendChild(wrap);
+        const note = document.createElement('p');
+        note.className = 'text-[10px] font-mono text-slate-500';
+        note.textContent = 'POS is the character position in the question text (0 = first character; FULL = after the read).';
+        body.appendChild(note);
     }
+
+    // Footer: the full-read count, the answer toggle and the target, as on the Buzzboard.
+    const foot = document.createElement('div');
+    foot.className = 'pt-2 flex flex-wrap items-center justify-between gap-2 text-xs border-t border-borderDark';
+    const footLeft = document.createElement('div');
+    footLeft.className = 'flex flex-wrap items-center gap-2';
+    if (telemetry.fullRead) {
+        footLeft.appendChild(questionChip(`FULL READ \u00b7 ${telemetry.fullRead}`, 'px-2 py-0.5 rounded text-[11px] font-mono font-medium border border-neonPink/50 bg-black text-neonPink'));
+    }
+    const answerBtn = document.createElement('button');
+    answerBtn.type = 'button';
+    answerBtn.className = 'inline-flex items-center text-slate-400 hover:text-white font-medium';
+    answerBtn.textContent = 'Show answer';
+    footLeft.appendChild(answerBtn);
+    foot.appendChild(footLeft);
+    foot.appendChild(questionChip(`Target: ${question.answer || '\u2014'}`, 'text-slate-500 font-mono text-[11px]'));
+    body.appendChild(foot);
+
+    const answerBox = document.createElement('div');
+    answerBox.className = 'bg-black border border-borderDark rounded-lg p-2.5 text-xs font-mono text-slate-200 space-y-1 hidden';
+    const answerLine = document.createElement('p');
+    answerLine.appendChild(questionChip('Answer: ', 'font-bold text-neonGreen'));
+    answerLine.appendChild(questionChip(question.answer || '\u2014', ''));
+    answerBox.appendChild(answerLine);
+    if (question.bonusAnswer) {
+        const bonusAnswerLine = document.createElement('p');
+        bonusAnswerLine.appendChild(questionChip('Bonus answer: ', 'font-bold text-neonCyan'));
+        bonusAnswerLine.appendChild(questionChip(question.bonusAnswer || '\u2014', ''));
+        answerBox.appendChild(bonusAnswerLine);
+    }
+    answerBtn.addEventListener('click', () => {
+        const hidden = answerBox.classList.toggle('hidden');
+        answerBtn.textContent = hidden ? 'Show answer' : 'Hide answer';
+    });
+    body.appendChild(answerBox);
 
     head.addEventListener('click', () => {
         const hidden = body.classList.toggle('hidden');
         arrow.style.transform = hidden ? 'rotate(0deg)' : 'rotate(180deg)';
-        snippet.classList.toggle('hidden', !hidden);
         if (hidden) openQuestionKeys.delete(question.key);
         else openQuestionKeys.add(question.key);
     });
@@ -953,7 +1156,7 @@ if (btnCloudAnalytics) {
             }
             
             // Standard CSV Headers expected by your processCSVData function
-            const headers = ["Q_Num", "Event_Type", "Team", "Player", "Correct", "Points", "Buzzpoint", "Buzz_Time", "Score_A", "Score_B", "Category", "Type", "QuestionText", "Answer", "BonusText", "BonusAnswer"];
+            const headers = ["Q_Num", "Event_Type", "Team", "Player", "Correct", "Points", "Buzzpoint", "BuzzCharIndex", "Buzz_Time", "Score_A", "Score_B", "Category", "Type", "QuestionText", "Answer", "BonusText", "BonusAnswer"];
             
             logs.forEach(cloudDoc => {
                 const fileName = `cloud_${cloudDoc.roomId}_${cloudDoc.updatedAt}.csv`;

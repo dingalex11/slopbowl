@@ -263,22 +263,28 @@
 
     // Packet text is untrusted, so every word becomes its own text-only button
     // rather than markup. Used for both the stem and each answer choice.
-    function appendWordTokens(holder, text, extraClass) {
+    function appendWordTokens(holder, text, extraClass, startOffset) {
         const parts = String(text || '').split(/(\s+)/);
+        // The char offset is the mark's place in the text the server exports: the stem,
+        // then each choice on its own line. It is what tells two equal words apart.
+        let offset = Number.isFinite(startOffset) ? Math.trunc(startOffset) : 0;
         parts.forEach((part) => {
             if (!part) return;
             if (/^\s+$/.test(part)) {
                 holder.appendChild(document.createTextNode(' '));
+                offset += part.length;
                 return;
             }
             const token = document.createElement('button');
             token.type = 'button';
             token.className = extraClass ? 'reader-token ' + extraClass : 'reader-token';
             token.dataset.word = part;
+            token.dataset.char = String(offset);
             token.textContent = part;
             token.disabled = true;
             token.addEventListener('click', () => markToken(part, token));
             holder.appendChild(token);
+            offset += part.length;
         });
     }
 
@@ -287,13 +293,19 @@
         if (!holder) return;
         holder.replaceChildren();
         if (!question.options.length) return;
+        // The stem and its choices are one text in the export, joined by a blank line.
+        const stem = String(question.raw_text || '').trim();
+        let start = stem.length + 2;
         question.options.forEach((option) => {
             // Choices are part of the read. Every word is its own buzzpoint so
             // a buzz inside a choice is tracked word-for-word, not by row.
+            const text = String(option == null ? '' : option).trim();
+            if (!text) return; // the server drops empty choices from the exported text
             const line = document.createElement('div');
             line.className = 'reader-option-line';
-            appendWordTokens(line, option, 'reader-option-word');
+            appendWordTokens(line, text, 'reader-option-word', start);
             holder.appendChild(line);
+            start += text.length + 1;
         });
     }
 
@@ -302,7 +314,8 @@
         if (!holder) return;
         selectedToken = null;
         holder.replaceChildren();
-        appendWordTokens(holder, question.raw_text || 'Waiting for the next question…');
+        const text = String(question.raw_text || 'Waiting for the next question…').trim();
+        appendWordTokens(holder, text);
         updateTokenState();
     }
 
@@ -362,7 +375,12 @@
         setFullReadEnabled(true);
         updateTokenState();
         if (typeof sendEvent === 'function') {
-            sendEvent('LOG_BUZZPOINT', { buzzpoint: value, after_read: false });
+            const charIndex = Number(element && element.dataset ? element.dataset.char : NaN);
+            sendEvent('LOG_BUZZPOINT', {
+                buzzpoint: value,
+                after_read: false,
+                char_index: Number.isFinite(charIndex) ? Math.trunc(charIndex) : null,
+            });
         }
     }
 
@@ -398,17 +416,23 @@
         }
     }
 
-    function applyBuzzpoint(buzzpoint, isAfterRead) {
+    function applyBuzzpoint(buzzpoint, isAfterRead, charIndex) {
         const value = String(buzzpoint || '').trim();
         if (!value) return;
         selectedBuzzpoint = value;
         afterRead = Boolean(isAfterRead) || value === 'Full Read';
+        const hasChar = charIndex !== null && charIndex !== undefined && Number.isFinite(Number(charIndex));
+        const charValue = hasChar ? String(Math.trunc(Number(charIndex))) : '';
         if (afterRead) questionFinished = true;
         if (afterRead) {
             selectedToken = null;
+        } else if (charValue) {
+            // The server echoes the exact mark, so a repeated word selects its own token.
+            selectedToken = Array.from(document.querySelectorAll('.reader-token'))
+                .find((token) => token.dataset.char === charValue) || null;
         } else if (!selectedToken || selectedToken.dataset.word !== value) {
-            // A reconnect or server echo carries only the word, not its occurrence.
-            // Preserve the moderator's exact mark; otherwise fall back to the first match.
+            // An older echo carries only the word. Preserve the moderator's exact mark;
+            // otherwise fall back to the first match.
             selectedToken = Array.from(document.querySelectorAll('.reader-token'))
                 .find((token) => token.dataset.word === value) || null;
         }

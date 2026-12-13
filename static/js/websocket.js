@@ -1,5 +1,9 @@
 const synth = window.speechSynthesis;
 let currentSpokenWord = "";
+// Character offset of the spoken word inside the exported question text. The read starts
+// with a short lead-in, which the server sends as char_offset; subtract it to keep the
+// mark on the same character Analytics stores.
+let currentSpokenChar = null;
 let isReading = false;
 
 let ws;
@@ -423,7 +427,7 @@ const ROOM_MESSAGE_HANDLERS = {
         if (window.ManualReader) window.ManualReader.setPhase(payload);
     },
     BUZZPOINT_SET(payload) {
-        if (window.ManualReader) window.ManualReader.setBuzzpoint(payload.buzzpoint, payload.after_read);
+        if (window.ManualReader) window.ManualReader.setBuzzpoint(payload.buzzpoint, payload.after_read, payload.char_index);
     },
     UPDATE_QUESTION(payload) {
         currentStageType = "TOSSUP";
@@ -495,7 +499,7 @@ const ROOM_MESSAGE_HANDLERS = {
             onlineReadCompletions = new Set();
         }
         advancePlayerToBuzzer();
-        speakText(payload.text, payload.reading_id || null);
+        speakText(payload.text, payload.reading_id || null, payload.char_offset || 0);
     },
     OPEN_BUZZ(payload) {
         onlineBuzzOpen = true;
@@ -602,11 +606,12 @@ const ROOM_MESSAGE_HANDLERS = {
         }
         if (isReading) {
             const spokenWord = currentSpokenWord;
+            const spokenChar = currentSpokenChar;
             // Stopping the read must not report a completion: the server takes the
             // next completion it sees as this read finishing, and that used to
             // start the next question's 5-second buzz timer before it was read.
             cancelSpeech();
-            sendEvent('LOG_BUZZPOINT', { buzzpoint: spokenWord });
+            sendEvent('LOG_BUZZPOINT', { buzzpoint: spokenWord, char_index: spokenChar });
         }
 
         setStage('BUZZ');
@@ -1010,6 +1015,7 @@ function cancelSpeech() {
     }
     window._activeUtterance = null;
     isReading = false;
+    currentSpokenChar = null;
     synth.cancel();
 }
 
@@ -1020,7 +1026,7 @@ function cancelSpeech() {
 const SPEECH_POLL_MS = 200;
 const SPEECH_START_GRACE_MS = 1500;
 
-function speakText(text, readingId = null) {
+function speakText(text, readingId = null, readCharOffset = 0) {
     try {
         const generation = ++readingGeneration;
 
@@ -1041,13 +1047,13 @@ function speakText(text, readingId = null) {
         // A read counts as in flight from the request onward, so a buzz during the
         // 50ms start delay stops it before it is spoken.
         isReading = true;
-        scheduleUtterance(text, readingId, generation, 0);
+        scheduleUtterance(text, readingId, generation, 0, readCharOffset);
     } catch (err) {
         sendReadingDone(readingId);
     }
 }
 
-function scheduleUtterance(text, readingId, generation, attempt) {
+function scheduleUtterance(text, readingId, generation, attempt, readCharOffset = 0) {
     setTimeout(() => {
         // A newer read replaced this one, so this utterance must stay silent.
         if (generation !== readingGeneration) return;
@@ -1059,8 +1065,20 @@ function scheduleUtterance(text, readingId, generation, attempt) {
 
         utterance.onboundary = (event) => {
             if (event.name === 'word') {
-                const wordStr = text.substring(event.charIndex);
-                currentSpokenWord = wordStr.split(/[ \n\r\t]+/, 1)[0].replace(/[^a-zA-Z0-9-]/g, '');
+                // The engine counts from the start of the utterance, lead-in included.
+                const offset = Number.isFinite(readCharOffset) ? Math.max(0, Math.trunc(readCharOffset)) : 0;
+                const localChar = Math.trunc(event.charIndex) - offset;
+                if (localChar >= 0) {
+                    const wordStr = text.substring(event.charIndex);
+                    currentSpokenWord = wordStr.split(/[ \n\r\t]+/, 1)[0].replace(/[^a-zA-Z0-9-]/g, '');
+                    currentSpokenChar = localChar;
+                } else {
+                    // A buzz during the "Reading for..." / "Tossup,  " lead-in has no
+                    // place in the question text. Clear both so an old-CSV word search
+                    // cannot turn the lead-in word into a mark.
+                    currentSpokenWord = "";
+                    currentSpokenChar = null;
+                }
                 // AUDIO-ONLY READOUT: the spoken word is tracked for buzzpoint
                 // logging but never displayed on screen.
             }
@@ -1084,6 +1102,7 @@ function scheduleUtterance(text, readingId, generation, attempt) {
                 return;
             }
             currentSpokenWord = "";
+            currentSpokenChar = null;
             sendReadingDone(readingId);
             // The timer trigger has been removed from here so it doesn't fire after reading the result!
         };
@@ -1092,7 +1111,7 @@ function scheduleUtterance(text, readingId, generation, attempt) {
             finished = true;  // This utterance is spent: a silence report cannot report it too.
             if (endWatch) clearInterval(endWatch);
             synth.cancel();
-            scheduleUtterance(text, readingId, generation, 1);
+            scheduleUtterance(text, readingId, generation, 1, readCharOffset);
         };
 
         // The engine stops speaking whether or not it delivers 'end'. Waiting on its own

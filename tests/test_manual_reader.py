@@ -826,16 +826,18 @@ class ManualReaderPageTests(unittest.TestCase):
         self.assertIn("document.createElement('button')", MANUAL_SOURCE)
         self.assertIn("token.textContent = part;", MANUAL_SOURCE)
         self.assertNotIn("innerHTML", MANUAL_SOURCE)
-        self.assertIn("sendEvent('LOG_BUZZPOINT', { buzzpoint: value, after_read: false });", MANUAL_SOURCE)
+        self.assertIn("sendEvent('LOG_BUZZPOINT', {", MANUAL_SOURCE)
+        self.assertIn("char_index: Number.isFinite(charIndex) ? Math.trunc(charIndex) : null,", MANUAL_SOURCE)
         self.assertIn("sendEvent('LOG_BUZZPOINT', { buzzpoint: 'Full Read', after_read: true });", MANUAL_SOURCE)
 
     def test_answer_choices_are_word_level_clickable_text(self):
         """A buzz inside a choice marks the exact word, not the whole choice."""
-        self.assertIn("appendWordTokens(line, option, 'reader-option-word');", MANUAL_SOURCE)
+        self.assertIn("appendWordTokens(line, text, 'reader-option-word', start);", MANUAL_SOURCE)
         self.assertIn("line.className = 'reader-option-line';", MANUAL_SOURCE)
         self.assertNotIn("reader-option-letter", MANUAL_SOURCE)
         self.assertIn("token.dataset.word = part;", MANUAL_SOURCE)
-        self.assertIn("sendEvent('LOG_BUZZPOINT', { buzzpoint: value, after_read: false });", MANUAL_SOURCE)
+        self.assertIn("token.dataset.char = String(offset);", MANUAL_SOURCE)
+        self.assertIn("char_index: Number.isFinite(charIndex) ? Math.trunc(charIndex) : null,", MANUAL_SOURCE)
         self.assertNotIn("reader-option bg-panel", MANUAL_SOURCE)
         self.assertNotIn("markOption", MANUAL_SOURCE)
         self.assertNotIn("selectedOption", MANUAL_SOURCE)
@@ -916,6 +918,27 @@ class ManualReaderLogTests(unittest.TestCase):
         self.assertIn("self.manual_buzzpoint = \"Full Read\"", source)
         self.assertIn("buzz_text", source)
 
+    def test_the_csv_carries_the_choices_and_the_exact_buzz_character(self):
+        moderator = ScienceBowlModerator(use_audio=False)
+        moderator._set_question_csv_metadata({
+            "tossup_text": "Stem?",
+            "tossup_options": ["W. One.", "X. Two."],
+            "tossup_answer": "Two",
+            "bonus_text": "Bonus?",
+            "bonus_options": ["Y. Three."],
+            "bonus_answer": "Three",
+        })
+        # The exported text is the text that was read: stem, then each choice on its own line.
+        self.assertEqual(moderator.current_question_text, "Stem?\n\nW. One.\nX. Two.")
+        self.assertEqual(moderator.current_question_bonus_text, "Bonus?\n\nY. Three.")
+        asyncio.run(moderator.log_event("TOSSUP", "Team A", "Alice", True, 4, "One", 1.0, buzz_char=9))
+        row = list(csv.DictReader(io.StringIO(moderator.generate_csv())))[-1]
+        self.assertEqual(row["BuzzCharIndex"], "9")
+        # A full read has no word, so it must not keep the previous attempt's mark.
+        asyncio.run(moderator.log_event("TOSSUP", "Team A", "Alice", False, 0, "Full Read", 0.0, buzz_char=9))
+        row = list(csv.DictReader(io.StringIO(moderator.generate_csv())))[-1]
+        self.assertEqual(row["BuzzCharIndex"], "")
+
     def test_the_csv_carries_the_question_category_type_text_and_answers(self):
         moderator = ScienceBowlModerator(use_audio=False)
         moderator.current_question_category = "Life Science"
@@ -945,7 +968,8 @@ class ManualReaderLogTests(unittest.TestCase):
         self.assertIn('self._set_question_csv_metadata(q_data)', source)
         self.assertIn('self.current_question_category = str(question.get("category", "GENERAL") or "GENERAL").strip()', source)
         self.assertIn('self.current_question_type = str(question.get("type", "") or "").strip()', source)
-        self.assertIn('self.current_question_text = str(question.get("tossup_text", "") or "").strip()', source)
+        self.assertIn('self.current_question_text = self._read_text_with_choices(', source)
+        self.assertIn('question.get("tossup_text", ""), question.get("tossup_options", [])', source)
         self.assertIn('self.current_question_answer = str(question.get("tossup_answer", "") or "").strip()', source)
 
 

@@ -45,6 +45,31 @@ class FrontendSecurityTests(unittest.TestCase):
         self.assertIn("bucket.correct", source)
         self.assertIn("bucket.negs", source)
 
+    def test_player_stats_show_correct_neg_incorrect_and_average_position(self):
+        source = (ROOT / "static/js/analytics.js").read_text(encoding="utf-8")
+        index = (ROOT / "index.html").read_text(encoding="utf-8")
+        for label in ("CORR", "NEG", "INC", "AVG POS"):
+            self.assertIn(label, source)
+            self.assertIn(label, index)
+        self.assertIn("p.incorrect", source)
+        self.assertIn("char_sum", source)
+        self.assertIn("char_count", source)
+        self.assertIn("analyticsBuzzPosition", source)
+        self.assertIn("subjectStats.incorrect", source)
+
+    def test_question_cards_use_the_buzzboard_layout_and_character_positions(self):
+        source = (ROOT / "static/js/analytics.js").read_text(encoding="utf-8")
+        main = (ROOT / "main.py").read_text(encoding="utf-8")
+        self.assertIn("function questionBuzzTelemetry", source)
+        self.assertIn("FULL READ", source)
+        self.assertIn("POS is the character position", source)
+        self.assertIn("whitespace-pre-wrap", source)
+        self.assertIn("charIndex", source)
+        # The backend records the exact mark and exports the choices the card shows.
+        self.assertIn("BuzzCharIndex", main)
+        self.assertIn("_read_text_with_choices", main)
+        self.assertIn("char_index", main)
+
     def test_analytics_renders_imported_values_as_text(self):
         source = (ROOT / "static/js/analytics.js").read_text(encoding="utf-8")
         self.assertIn("playerName.textContent", source)
@@ -129,7 +154,7 @@ class FrontendSecurityTests(unittest.TestCase):
         # retries once and then reports the failure with the read's id.
         self.assertIn("function sendReadingFailed(readingId)", source)
         self.assertIn("sendEvent('READING_FAILED', { reading_id: readingId || currentReadingId });", source)
-        self.assertIn("scheduleUtterance(text, readingId, generation, 1);", source)
+        self.assertIn("scheduleUtterance(text, readingId, generation, 1, readCharOffset);", source)
         self.assertIn("}, attempt === 0 ? 50 : 350);", source)
         # The buzz path stops the read through cancelSpeech (handlers detached) rather
         # than cancelling the speech engine directly, which left a completion behind.
@@ -137,7 +162,7 @@ class FrontendSecurityTests(unittest.TestCase):
         # Completions carry the id of the read they belong to, not whichever read the
         # page happens to be on when the event fires.
         self.assertIn("const readingId = payload.reading_id || currentReadingId;", source)
-        self.assertIn("speakText(payload.text, payload.reading_id || null);", source)
+        self.assertIn("speakText(payload.text, payload.reading_id || null, payload.char_offset || 0);", source)
 
     def test_a_read_whose_end_event_never_arrives_still_reports_completion(self):
         """A long question can stop speaking without Chromium delivering 'end'.

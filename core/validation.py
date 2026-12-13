@@ -138,6 +138,10 @@ def validate_client_event(event_type: Any, payload: Any) -> dict[str, Any]:
         _bounded_string(payload.get("buzzpoint", ""), "buzzpoint", 80, allow_empty=True)
         if "after_read" in payload and not isinstance(payload["after_read"], bool):
             raise ValueError("after_read must be true or false")
+        char_index = payload.get("char_index")
+        if char_index is not None:
+            if isinstance(char_index, bool) or not isinstance(char_index, int) or not 0 <= char_index <= 1_000_000:
+                raise ValueError("char_index must be a non-negative integer")
     elif event_type == "SET_READING_MODE":
         # stations: every browser speaks the tossup itself. moderator: the moderator's
         # station is the only reader, so the room shares one voice and one read clock.

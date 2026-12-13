@@ -1689,15 +1689,20 @@
               <th class="py-2 px-3">PTS</th>
               <th class="py-2 px-3">PPG</th>
               <th class="py-2 px-3 text-neonAmber">PPA</th>
+              <th class="py-2 px-3 text-teamA">CORR</th>
+              <th class="py-2 px-3 text-red-400">NEG</th>
+              <th class="py-2 px-3 text-neonPink">INC</th>
+              <th class="py-2 px-3 text-cyan-400" title="Average character position of a tossup buzz in the question text (0 = first character)">AVG POS</th>
               <th class="py-2 px-3 text-neonCyan">INT ACC %</th>
               <th class="py-2 px-3 text-neonPink">INT RATE %</th>
               <th class="py-2 px-3 text-neonGreen">AVG SPD (s)</th>
             </tr>
           </thead>
           <tbody id="player-stats-body" class="divide-y divide-borderDark text-slate-300">
-            <tr><td colspan="7" class="py-4 text-center text-slate-600">Awaiting data...</td></tr>
+            <tr><td colspan="11" class="py-4 text-center text-slate-600">Awaiting data...</td></tr>
           </tbody>
         </table>
+        <p class="text-[10px] font-mono text-slate-400 mt-2">CORR = correct tossups, NEG = &minus;4 tossups, INC = other incorrect tossups, AVG POS = average character position of a tossup buzz (0 = first character). Each player line also shows C/N/I and average tossup position by subject. Bossup marks use the bonus text, so they show on the card but not in AVG POS.</p>
       </div>
 
       <div class="mt-4 bg-black rounded-xl p-3 border border-borderDark">
@@ -1711,7 +1716,7 @@
             <div id="question-subject-filters" class="flex flex-wrap gap-1"></div>
           </div>
         </div>
-        <p class="text-[10px] text-slate-500 font-mono mb-2">Click a question to open its full text, answer and every buzz from the CSV.</p>
+        <p class="text-[10px] text-slate-500 font-mono mb-2">Click a question to open its choices, answer and every buzz. POS is the exact character position in the question text.</p>
         <div id="question-buzz-list" class="space-y-2">
           <p class="text-xs font-mono text-slate-500">Awaiting data...</p>
         </div>

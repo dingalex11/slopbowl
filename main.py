@@ -143,6 +143,7 @@ class ScienceBowlModerator:
         self.manual_read_started = 0.0
         self.manual_buzzpoint = ""
         self.manual_after_read = False
+        self.current_buzz_char = None
         self.manual_question = {}
         # The most recently staged question (preview or live), used by recovery snapshots.
         self.current_question_payload = {}
@@ -185,6 +186,7 @@ class ScienceBowlModerator:
             "manual_phase": dict(self.manual_phase),
             "manual_read_complete": bool(self.manual_read_complete),
             "manual_buzzpoint": self.manual_buzzpoint,
+            "manual_buzz_char": self.current_buzz_char,
             "manual_after_read": bool(self.manual_after_read),
             "match_complete_notified": bool(self.match_complete_notified),
             "match_complete_question_count": self.match_complete_question_count,
@@ -259,6 +261,8 @@ class ScienceBowlModerator:
         self.ui_state = dict(data.get("ui_state") or {"show": "TOSSUP" if self.question_bank else "NONE", "overrides": False, "can_override": False, "bossup": False})
         self.manual_read_complete = bool(data.get("manual_read_complete", False))
         self.manual_buzzpoint = str(data.get("manual_buzzpoint", "") or "")
+        restored_char = data.get("manual_buzz_char")
+        self.current_buzz_char = restored_char if isinstance(restored_char, int) and restored_char >= 0 else None
         self.manual_after_read = bool(data.get("manual_after_read", False))
         self.match_complete_notified = bool(data.get("match_complete_notified", False))
         self.match_complete_question_count = data.get("match_complete_question_count")
@@ -547,6 +551,7 @@ class ScienceBowlModerator:
         self.manual_read_started = 0.0
         self.manual_buzzpoint = ""
         self.manual_after_read = False
+        self.current_buzz_char = None
         self.manual_question = {}
         self.read_session.reset()
         self.online_buzz_open = False
@@ -589,6 +594,20 @@ class ScienceBowlModerator:
         self.current_question_answer = ""
         self.current_question_bonus_text = ""
         self.current_question_bonus_answer = ""
+        self.current_buzz_char = None
+
+    @staticmethod
+    def _read_text_with_choices(stem, choices):
+        """The text that was read: the stem, then each choice on its own line.
+
+        The Buzzpoint Board exports the same shape, so a buzz inside a choice points at a
+        real character in the exported text instead of past the end of a stem-only one.
+        """
+        text = str(stem or "").strip()
+        options = [str(option).strip() for option in (choices or []) if str(option).strip()]
+        if not options:
+            return text
+        return text + "\n\n" + "\n".join(options)
 
     def _set_question_csv_metadata(self, q_data):
         """Copy the staged question onto every log row, so an exported match can
@@ -596,10 +615,16 @@ class ScienceBowlModerator:
         question = q_data if isinstance(q_data, dict) else {}
         self.current_question_category = str(question.get("category", "GENERAL") or "GENERAL").strip()
         self.current_question_type = str(question.get("type", "") or "").strip()
-        self.current_question_text = str(question.get("tossup_text", "") or "").strip()
+        self.current_question_text = self._read_text_with_choices(
+            question.get("tossup_text", ""), question.get("tossup_options", [])
+        )
         self.current_question_answer = str(question.get("tossup_answer", "") or "").strip()
-        self.current_question_bonus_text = str(question.get("bonus_text", "") or "").strip()
+        self.current_question_bonus_text = self._read_text_with_choices(
+            question.get("bonus_text", ""), question.get("bonus_options", [])
+        )
         self.current_question_bonus_answer = str(question.get("bonus_answer", "") or "").strip()
+        # Each attempt starts with no mark; the buzz capture sets it.
+        self.current_buzz_char = None
 
     @staticmethod
     def _safe_csv_value(value):
@@ -611,14 +636,27 @@ class ScienceBowlModerator:
 
     def generate_csv(self):
         output = io.StringIO()
-        fieldnames = ["Q_Num", "Event_Type", "Team", "Player", "Correct", "Points", "Buzzpoint", "Buzz_Time", "Score_A", "Score_B", "Category", "Type", "QuestionText", "Answer", "BonusText", "BonusAnswer"]
+        fieldnames = ["Q_Num", "Event_Type", "Team", "Player", "Correct", "Points", "Buzzpoint", "BuzzCharIndex", "Buzz_Time", "Score_A", "Score_B", "Category", "Type", "QuestionText", "Answer", "BonusText", "BonusAnswer"]
         writer = csv.DictWriter(output, fieldnames=fieldnames)
         writer.writeheader()
         for row in self.match_log:
             writer.writerow({key: self._safe_csv_value(value) for key, value in row.items()})
         return output.getvalue()
 
-    async def log_event(self, event_type: str, team: str, player: str, is_correct: bool | None, points: int, buzzpoint: str = "", buzz_time: float = 0.0):
+    async def log_event(self, event_type: str, team: str, player: str, is_correct: bool | None, points: int, buzzpoint: str = "", buzz_time: float = 0.0, buzz_char: int | None = None):
+        # Only a real buzz has a position. A challenge, dead question or bonus row must
+        # not inherit the last attempt's mark.
+        buzz_events = {"TOSSUP", "TOSSUP_REBOUND", "BOSSUP", "UNJUDGED"}
+        char_index = buzz_char if buzz_char is not None else (self.current_buzz_char if event_type in buzz_events else None)
+        label = str(buzzpoint or "").strip().lower()
+        if label in {"", "full read", "dead", "time", "override", "question dead"}:
+            char_index = None
+        try:
+            parsed = int(char_index) if char_index is not None else None
+        except (TypeError, ValueError):
+            parsed = None
+        # A stale or out-of-range mark is worse than no mark: it would name the last word.
+        char_index = parsed if parsed is not None and 0 <= parsed < len(self.current_question_text) else ""
         entry = {
             "Q_Num": self.state.question_number,
             "Event_Type": event_type,
@@ -627,6 +665,7 @@ class ScienceBowlModerator:
             "Correct": is_correct,
             "Points": points,
             "Buzzpoint": buzzpoint,
+            "BuzzCharIndex": char_index,
             "Buzz_Time": f"{buzz_time:.3f}",
             "Score_A": self.state.team_a_score,
             "Score_B": self.state.team_b_score,
@@ -1096,6 +1135,7 @@ class ScienceBowlModerator:
         buzz_time = max(0.0, asyncio.get_running_loop().time() - self.manual_read_started)
         self.manual_after_read = bool(self.manual_read_complete)
         self.manual_buzzpoint = "Full Read" if self.manual_after_read else ""
+        self.current_buzz_char = None
 
         self.state.transition_to(GameState.LISTENING_TOSSUP_ANSWER)
         await self.outbound_queue.put({"type": "BUZZ", "payload": {"team": team, "player": player, "raw_team": raw_team, "raw_player": raw_player, "after_read": self.manual_after_read, "source": str(buzz_event.payload.get("source", "manual"))}})
@@ -1114,17 +1154,25 @@ class ScienceBowlModerator:
             if evt_type == "LOG_BUZZPOINT":
                 after_read = bool(event.payload.get("after_read", False)) or self.manual_read_complete
                 word = str(event.payload.get("buzzpoint", "") or "").strip()
+                char_index = event.payload.get("char_index")
                 if after_read:
                     self.manual_after_read = True
                     self.manual_buzzpoint = "Full Read"
+                    self.current_buzz_char = None
                 elif word:
                     self.manual_after_read = False
                     self.manual_buzzpoint = word
+                    self.current_buzz_char = (
+                        char_index
+                        if type(char_index) is int and 0 <= char_index < len(self.current_question_text)
+                        else None
+                    )
                 else:
                     continue
                 self.state.is_interrupted = not self.manual_after_read
                 await self.outbound_queue.put({"type": "BUZZPOINT_SET", "payload": {
                     "buzzpoint": self.manual_buzzpoint,
+                    "char_index": self.current_buzz_char,
                     "after_read": self.manual_after_read,
                     "points_if_wrong": 0 if self.manual_after_read else -4,
                 }})
@@ -1291,12 +1339,14 @@ class ScienceBowlModerator:
         tossup_answer = str(q_data.get('tossup_answer', '')).strip()
         category = str(q_data.get('category', 'GENERAL')).strip()
         
-        # Format multiple choice options for TTS
+        # The spoken text starts with the same stem and choices the CSV records, after a
+        # short lead-in. The lead-in length is sent with the read so a captured speech
+        # offset can become an offset into the exported question text.
         tossup_options = q_data.get('tossup_options', [])
-        options_spoken = " ".join(tossup_options) if tossup_options else ""
-        
+        canonical_text = self._read_text_with_choices(tossup_text, tossup_options)
         prefix = f"Reading for {allowed_team} only. " if allowed_team else ""
-        text_to_read = prefix + f"Tossup,  " + tossup_text + "  " + options_spoken
+        read_lead = prefix + "Tossup,  "
+        text_to_read = read_lead + canonical_text
         
         safe_display_text = text_to_read if text_to_read else "[WARNING: PYTHON MEMORY HAS NO TEXT FOR THIS QUESTION]"
 
@@ -1317,7 +1367,7 @@ class ScienceBowlModerator:
             if self.use_audio and text_to_read:
                 self.read_session.drop_stale_reports(self.inbound_queue)
                 reading_id = self._new_reading_id()
-                reading_payload = {"text": text_to_read}
+                reading_payload = {"text": text_to_read, "char_offset": len(read_lead)}
                 if reading_id:
                     reading_payload["reading_id"] = reading_id
                 if self.reading_mode == "moderator":
@@ -1500,6 +1550,12 @@ class ScienceBowlModerator:
                     
                     if evt_type == "LOG_BUZZPOINT":
                         buzzpoint_word = reply.payload.get("buzzpoint", "")
+                        char_index = reply.payload.get("char_index")
+                        self.current_buzz_char = (
+                        char_index
+                        if type(char_index) is int and 0 <= char_index < len(self.current_question_text)
+                        else None
+                    )
                         break
                     self.inbound_queue.put_nowait(reply)
                     await asyncio.sleep(0.05)
